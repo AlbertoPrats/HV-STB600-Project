@@ -1,0 +1,32 @@
+item_label,marble_no,approved_standard(yes/no),d1_mm,d2_mm,d3_mm,notes
+t1_clear_catseye,1,yes,,,,
+t1_clear_catseye,2,yes,,,,
+t1_clear_catseye,3,yes,,,,
+t2_blue_solid,1,yes,,,,
+t2_blue_solid,2,yes,,,,
+t2_blue_solid,3,yes,,,,
+t3_blue_speckled,1,yes,,,,
+t3_blue_speckled,2,yes,,,,
+t3_blue_speckled,3,yes,,,,
+t4_red_speckled,1,yes,,,,
+t4_red_speckled,2,yes,,,,
+t4_red_speckled,3,yes,,,,
+t5_teal_solid,1,yes,,,,
+t5_teal_solid,2,yes,,,,
+t5_teal_solid,3,yes,,,,
+t6_orange_swirl,1,yes,,,,
+t6_orange_swirl,2,yes,,,,
+t6_orange_swirl,3,yes,,,,
+t7_white_line,1,yes,,,,
+t7_white_line,2,yes,,,,
+t7_white_line,3,yes,,,,
+t8_clear_orange,1,yes,,,,
+t8_clear_orange,2,yes,,,,
+t8_clear_orange,3,yes,,,,
+oversize,1,no,,,,type?
+oversize,2,no,,,,type?
+oversize,3,no,,,,type?
+oversize,4,no,,,,type?
+foreign,1,no,,,,what is it?
+foreign,2,no,,,,what is it?
+foreign,3,no,,,,what is it?
