@@ -1,0 +1,2730 @@
+=================== capture.py ===================
+"""Lab-day image acquisition for the free-fall marble inspection project.
+
+One live window. The program grabs every camera frame, compares it with an
+empty-scene background inside a region of interest (ROI) and, when a marble
+falls through, stores the whole passage (a few frames before, all frames
+during, a few after) as one "drop" under the label you selected. Each drop
+is one training/test sample with its ground-truth label = folder name.
+
+Run (from this folder, with the course venv):
+    ../bin/python capture.py                      # real Basler camera
+    ../bin/python capture.py --sim                # simulated falling marbles (no camera)
+    ../bin/python capture.py --emulate --info     # pylon camera emulator, print features
+    ../bin/python capture.py --info               # print the real camera's features and exit
+
+Keys in the live window (press h to show them on screen):
+    1..9, 0   select label 1..10 from labels.txt      [ / ]  previous / next label
+    SPACE     arm / disarm automatic drop recording
+    u         undo: delete the last saved drop
+    b         capture a new background (scene must be empty!)
+    o         draw the detection ROI with the mouse (ENTER to accept, c to cancel)
+    s         save a still frame (setup photos, a marble held still ...)
+    r         record a few seconds of continuous raw video
+    e / d     exposure longer (brighter) / shorter (darker)
+    g / v     gain higher (brighter) / lower (darker)
+    i / k     trigger threshold higher / lower    a / z  minimum blob area higher / lower
+    w         camera auto white balance once (point it at the white background)
+    c         cycle Bayer pattern used for display (only if colours look wrong)
+    f         toggle 1:1 zoom on the ROI (for focusing)
+    h         help overlay              q / ESC  quit (settings are saved)
+"""
+
+import argparse
+import collections
+import datetime
+import os
+import queue
+import shutil
+import sys
+import threading
+import time
+
+import cv2
+import numpy as np
+
+from marble_io import BAYER_CODES, draw_text, montage, to_bgr, write_json, read_json
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+# --------------------------------------------------------------------------
+# Cameras
+# --------------------------------------------------------------------------
+class BaslerCamera:
+    """Thin wrapper around a pypylon InstantCamera with all automatic modes off."""
+
+    PREFERRED_FORMATS = ["BayerRG8", "BayerBG8", "BayerGR8", "BayerGB8", "Mono8"]
+
+    def __init__(self, args):
+        from pypylon import genicam, pylon
+        self.pylon, self.genicam = pylon, genicam
+        tl = pylon.TlFactory.GetInstance()
+        devices = tl.EnumerateDevices()
+        if not devices:
+            sys.exit("No Basler camera found. Check: USB 3 port (blue), cable, udev rules / pylon installed, "
+                     "and that pylon Viewer is CLOSED (only one program can open the camera).")
+        dev = devices[0]
+        if args.serial:
+            dev = next((d for d in devices if d.GetSerialNumber() == args.serial), None)
+            if dev is None:
+                sys.exit(f"No camera with serial {args.serial}")
+        self.cam = pylon.InstantCamera(tl.CreateDevice(dev))
+        self.cam.Open()
+        self.model = dev.GetModelName()
+        self.serial = dev.GetSerialNumber() if hasattr(dev, "GetSerialNumber") else ""
+        if args.load_pfs:  # reproduce a previously saved setup exactly
+            pylon.FeaturePersistence.Load(args.load_pfs, self.cam.GetNodeMap(), True)
+        self._configure(args)
+        # Buffers absorb short stalls of the Python loop, but they must fit in the kernel's
+        # USB memory (usbfs_memory_mb): use ~400 MB worth, 10..200 buffers.
+        frame_bytes = self.get("PayloadSize") or self.cam.Width.Value * self.cam.Height.Value
+        self.cam.MaxNumBuffer.Value = int(min(200, max(10, 400e6 // frame_bytes)))
+        try:
+            usbfs = int(open("/sys/module/usbcore/parameters/usbfs_memory_mb").read())
+            if usbfs < 500:
+                print(f"\n  WARNING: usbfs_memory_mb = {usbfs} (too small, the stream will break up). Run:\n"
+                      "  sudo sh -c 'echo 1000 > /sys/module/usbcore/parameters/usbfs_memory_mb'\n")
+        except OSError:
+            pass
+        self.cam.StartGrabbing(pylon.GrabStrategy_OneByOne)
+        self.last_id = None
+        self.skipped = 0
+        self.errors, self.bad_in_row = 0, 0
+
+    # -- generic GenICam node access (USB and GigE cameras name things differently)
+    def node(self, *names):
+        nm = self.cam.GetNodeMap()
+        for n in names:
+            try:
+                nd = nm.GetNode(n)
+            except Exception:
+                nd = None
+            if nd is not None and self.genicam.IsAvailable(nd):
+                return nd
+        return None
+
+    def set(self, names, value):
+        nd = self.node(*names) if isinstance(names, (list, tuple)) else self.node(names)
+        if nd is None or not self.genicam.IsWritable(nd):
+            return None
+        try:
+            if hasattr(nd, "Min") and not isinstance(value, (str, bool)):
+                value = min(max(value, nd.Min), nd.Max)
+                if isinstance(nd.Value, int):  # only integer nodes have an increment
+                    try:
+                        inc = nd.Inc or 1
+                    except Exception:
+                        inc = 1
+                    value = int(nd.Min + round((value - nd.Min) / inc) * inc)
+            nd.Value = value
+            return nd.Value
+        except Exception as e:  # never crash the capture because of one setting
+            print(f"  could not set {names} = {value}: {e}")
+            return None
+
+    def get(self, *names):
+        nd = self.node(*names)
+        try:
+            return nd.Value if nd is not None else None
+        except Exception:
+            return None
+
+    def _configure(self, args):
+        c = self.cam
+        # Every automatic function off: the settings must be frozen for the whole project.
+        for auto in ["ExposureAuto", "GainAuto", "BalanceWhiteAuto"]:
+            self.set(auto, "Off")
+        # Pixel format: 8-bit Bayer keeps full colour info at 1 byte/pixel (max frame rate).
+        fmt = args.pixel_format
+        if not fmt:
+            avail = list(c.PixelFormat.Symbolics)
+            fmt = next((f for f in self.PREFERRED_FORMATS if f in avail), c.PixelFormat.Value)
+        c.PixelFormat.Value = fmt
+        self.pixel_format = fmt
+        # Sensor area of interest: fewer rows = higher frame rate.
+        if args.width or args.height:
+            self.set("OffsetX", 0)
+            self.set("OffsetY", 0)
+            if args.width:
+                self.set("Width", args.width)
+            if args.height:
+                self.set("Height", args.height)
+            self.set("OffsetX", args.offset_x if args.offset_x is not None else (self.get("WidthMax") - self.get("Width")) // 2)
+            self.set("OffsetY", args.offset_y if args.offset_y is not None else (self.get("HeightMax") - self.get("Height")) // 2)
+        if not args.load_pfs or args.exposure:
+            self.set(["ExposureTime", "ExposureTimeAbs"], float(args.exposure or 200))
+        if not args.load_pfs or args.gain is not None:
+            self.set(["Gain", "GainAbs"], float(args.gain or 0.0)) or self.set("GainRaw", int(args.gain or 0))
+        self.set("DeviceLinkThroughputLimitMode", "Off")  # USB3: use the full bandwidth
+        if args.fps:
+            self.set("AcquisitionFrameRateEnable", True)
+            self.set(["AcquisitionFrameRate", "AcquisitionFrameRateAbs"], float(args.fps))
+        else:
+            self.set("AcquisitionFrameRateEnable", False)  # free run = as fast as possible
+
+    @property
+    def exposure(self):
+        return self.get("ExposureTime", "ExposureTimeAbs")
+
+    def set_exposure(self, us):
+        return self.set(["ExposureTime", "ExposureTimeAbs"], float(us))
+
+    @property
+    def gain(self):
+        g = self.get("Gain", "GainAbs")
+        return g if g is not None else self.get("GainRaw")
+
+    def set_gain(self, g):
+        r = self.set(["Gain", "GainAbs"], float(g))
+        return r if r is not None else self.set("GainRaw", int(g))
+
+    def white_balance_once(self):
+        if self.set("BalanceWhiteAuto", "Once") is None:
+            print("  camera has no auto white balance")
+
+    def grab(self):
+        r = self.cam.RetrieveResult(1000, self.pylon.TimeoutHandling_Return)
+        if r is None or not r.IsValid():
+            return None, None
+        try:
+            if not r.GrabSucceeded():
+                self.errors += 1
+                self.bad_in_row += 1
+                if self.errors <= 5 or self.errors % 100 == 0:
+                    print(f"  grab error #{self.errors}:", r.ErrorDescription)
+                if self.bad_in_row >= 10:  # stream broken: restart it
+                    print("  restarting the image stream")
+                    self.cam.StopGrabbing()
+                    self.cam.StartGrabbing(self.pylon.GrabStrategy_OneByOne)
+                    self.bad_in_row, self.last_id = 0, None
+                return None, None
+            self.bad_in_row = 0
+            img = r.Array.copy()  # copy: the buffer goes back to the camera on Release()
+            fid = r.BlockID if r.BlockID else r.ImageNumber
+            if self.last_id is not None and fid > self.last_id + 1:
+                self.skipped += fid - self.last_id - 1  # frames lost on the way to the PC
+            self.last_id = fid
+            return img, {"frame_id": int(fid), "cam_ts": int(r.TimeStamp)}
+        finally:
+            r.Release()
+
+    def settings(self):
+        keys = ["DeviceModelName", "DeviceSerialNumber", "DeviceFirmwareVersion", "PixelFormat",
+                "Width", "Height", "OffsetX", "OffsetY", "BinningHorizontal", "BinningVertical",
+                "ExposureTime", "ExposureTimeAbs", "Gain", "GainAbs", "GainRaw", "BlackLevel", "Gamma",
+                "AcquisitionFrameRateEnable", "AcquisitionFrameRate", "AcquisitionFrameRateAbs",
+                "ResultingFrameRate", "ResultingFrameRateAbs", "SensorWidth", "SensorHeight",
+                "SensorPixelWidth", "SensorPixelHeight", "DeviceLinkSpeed", "DeviceLinkThroughputLimitMode"]
+        s = {k: self.get(k) for k in keys}
+        for ch in ["Red", "Green", "Blue"]:
+            if self.set("BalanceRatioSelector", ch) is not None:
+                s[f"BalanceRatio{ch}"] = self.get("BalanceRatio", "BalanceRatioAbs")
+        return {k: v for k, v in s.items() if v is not None}
+
+    def save_pfs(self, path):
+        """Dump all camera features to a .pfs file. ace 2 cameras refuse this while
+        streaming, so pause the stream around it. Never crash the capture over it."""
+        grabbing = self.cam.IsGrabbing()
+        try:
+            if grabbing:
+                self.cam.StopGrabbing()
+            self.pylon.FeaturePersistence.Save(path, self.cam.GetNodeMap())
+        except Exception as e:
+            print(f"  (camera.pfs not saved: {e}; session.json still has the settings)")
+        finally:
+            if grabbing:
+                self.cam.StartGrabbing(self.pylon.GrabStrategy_OneByOne)
+                self.last_id = None  # frame numbering restarts
+
+    def close(self):
+        self.cam.StopGrabbing()
+        self.cam.Close()
+
+
+class SimCamera:
+    """Synthetic camera: coloured balls falling over a white tube background.
+
+    Lets you rehearse the whole workflow (and test the trigger logic) without
+    the real camera. It delivers BayerRG8 frames like a colour Basler camera.
+    """
+
+    def __init__(self, args):
+        self.model, self.serial, self.pixel_format = "SimCamera", "0", "BayerRG8"
+        self.w, self.h = args.width or 960, args.height or 720
+        self.fps = args.fps or 200
+        self._exp, self._gain = float(args.exposure or 200), float(args.gain or 0)
+        self.skipped, self.n, self.t0 = 0, 0, time.time()
+        yy, xx = np.mgrid[0:self.h, 0:self.w]
+        r2 = ((xx - self.w / 2) ** 2 + (yy - self.h / 2) ** 2) / (self.w / 2) ** 2
+        self.bg = np.clip(230 - 60 * r2, 0, 255).astype(np.float32)  # vignetted white
+        self.rng = np.random.default_rng(0)
+        self.balls = []
+        self.next_drop = 0.5
+
+    exposure = property(lambda s: s._exp)
+    gain = property(lambda s: s._gain)
+
+    def set_exposure(self, us):
+        self._exp = float(np.clip(us, 20, 100000))
+        return self._exp
+
+    def set_gain(self, g):
+        self._gain = float(np.clip(g, 0, 24))
+        return self._gain
+
+    def white_balance_once(self):
+        pass
+
+    def grab(self):
+        self.n += 1
+        t = self.n / self.fps
+        lag = t - (time.time() - self.t0)
+        if lag > 0:
+            time.sleep(lag)  # real-time pacing
+        if t >= self.next_drop:  # new marble every 2-3 s, sometimes a bounce
+            colour = self.rng.integers(30, 255, 3)
+            self.balls.append(dict(x=self.rng.uniform(0.35, 0.65) * self.w, y=-60.0, v=900.0,
+                                   r=self.rng.uniform(40, 60), c=colour, bounce=self.rng.random() < 0.3))
+            self.next_drop = t + self.rng.uniform(2.0, 3.0)
+        scale = (self._exp / 200) * 10 ** (self._gain / 20)
+        if getattr(self, "_scale", None) != scale:  # cache the background for this brightness
+            self._scale = scale
+            bg = np.clip(self.bg * scale, 0, 255).astype(np.uint8)
+            self._bg = np.repeat(bg[..., None], 3, axis=2)
+            self._noise = [self.rng.integers(-3, 4, (self.h, self.w), dtype=np.int16) for _ in range(4)]
+        img = self._bg.copy()
+        dt = 1 / self.fps
+        for b in list(self.balls):
+            b["v"] += 9810 * 0.25 * dt  # px/s^2 (0.25 mm/px)
+            b["y"] += b["v"] * dt
+            if b["y"] > self.h + 80:
+                if b["bounce"]:
+                    b["bounce"], b["v"], b["y"] = False, -700.0, self.h + 60
+                else:
+                    self.balls.remove(b)
+                    continue
+            col = [min(255.0, float(v) * scale) for v in b["c"]]
+            cv2.circle(img, (int(b["x"]), int(b["y"])), int(b["r"]), col, -1, cv2.LINE_AA)
+            cv2.circle(img, (int(b["x"] - b["r"] / 3), int(b["y"] - b["r"] / 3)), int(b["r"] / 5), (255, 255, 255), -1)
+        bayer = np.empty((self.h, self.w), np.uint8)  # build an RGGB mosaic from the BGR image
+        bayer[0::2, 0::2] = img[0::2, 0::2, 2]
+        bayer[0::2, 1::2] = img[0::2, 1::2, 1]
+        bayer[1::2, 0::2] = img[1::2, 0::2, 1]
+        bayer[1::2, 1::2] = img[1::2, 1::2, 0]
+        bayer = np.clip(bayer + self._noise[self.n % 4], 0, 255).astype(np.uint8)  # sensor noise
+        return bayer, {"frame_id": self.n, "cam_ts": int(t * 1e9)}
+
+    def settings(self):
+        return {"DeviceModelName": self.model, "PixelFormat": self.pixel_format, "Width": self.w,
+                "Height": self.h, "ExposureTime": self._exp, "Gain": self._gain, "AcquisitionFrameRate": self.fps}
+
+    def save_pfs(self, path):
+        pass
+
+    def close(self):
+        pass
+
+
+# --------------------------------------------------------------------------
+# Drop detection: background subtraction inside the ROI
+# --------------------------------------------------------------------------
+class DropDetector:
+    """Decides, frame by frame, whether something is moving through the ROI.
+
+    The frame is shrunk by `scale` (area averaging, which also removes the
+    Bayer pattern), compared with a background image and thresholded.
+    The number of changed pixels inside the ROI is the "foreground area".
+    """
+
+    def __init__(self, shape, scale=4, thresh=25, min_area=15, roi=None, bayer=True):
+        self.scale, self.thresh, self.min_area, self.bayer = scale, thresh, min_area, bayer
+        self.small_shape = (shape[1] // scale, shape[0] // scale)  # (w, h) for cv2.resize
+        self.roi = roi or [0, 0, shape[1], shape[0]]  # x, y, w, h in full-resolution pixels
+        self.bg = None
+        self.kernel = np.ones((3, 3), np.uint8)
+
+    def small(self, raw):
+        """Shrunken colour image. Colour matters: a pale marble on the white tube can have
+        almost the same brightness as the background but a different hue."""
+        if raw.ndim == 2 and self.bayer:  # split the mosaic into its R, G, B planes (half size)
+            raw = np.dstack([raw[0::2, 0::2], raw[0::2, 1::2], raw[1::2, 1::2]])
+        return cv2.resize(raw, self.small_shape, interpolation=cv2.INTER_AREA)
+
+    def set_background(self, raws):
+        smalls = np.stack([self.small(r) for r in raws])
+        self.bg = np.median(smalls, axis=0).astype(np.float32)
+
+    def measure(self, raw):
+        """Return (foreground area in small pixels, bbox in full-res pixels or None, small image)."""
+        s = self.small(raw)
+        if self.bg is None:
+            self.bg = s.astype(np.float32)
+        x, y, w, h = [v // self.scale for v in self.roi]
+        diff = cv2.absdiff(s[y:y + h, x:x + w], self.bg[y:y + h, x:x + w].astype(np.uint8))
+        if diff.ndim == 3:
+            diff = diff.max(axis=2)  # changed in ANY colour channel
+        mask = cv2.morphologyEx((diff > self.thresh).astype(np.uint8), cv2.MORPH_OPEN, self.kernel)
+        area = int(cv2.countNonZero(mask))
+        bbox = None
+        if area >= self.min_area:
+            bx, by, bw, bh = cv2.boundingRect(mask)
+            k = self.scale
+            bbox = [(bx + x) * k, (by + y) * k, bw * k, bh * k]
+        return area, bbox, s
+
+    def adapt(self, s, alpha=0.02):
+        """Slowly follow lighting drift while the scene is empty."""
+        cv2.accumulateWeighted(s.astype(np.float32), self.bg, alpha)
+
+
+# --------------------------------------------------------------------------
+# Background writer (PNG encoding must not slow down the grab loop)
+# --------------------------------------------------------------------------
+class Writer(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.q = queue.Queue()
+        self.last_preview = None
+        self.preview_version = 0
+        self.start()
+
+    def run(self):
+        while True:
+            job = self.q.get()
+            try:
+                job()
+            except Exception as e:
+                print("  WRITE ERROR:", e)
+            self.q.task_done()
+
+    def submit(self, fn):
+        self.q.put(fn)
+
+
+PNG = [cv2.IMWRITE_PNG_COMPRESSION, 1]  # fast, still lossless
+
+
+def save_drop(writer, ddir, frames, meta, pixfmt):
+    def job():
+        os.makedirs(ddir, exist_ok=True)
+        bgr = []
+        for i, (raw, info) in enumerate(frames):
+            cv2.imwrite(os.path.join(ddir, info["file"]), raw, PNG)
+            bgr.append(to_bgr(raw, pixfmt))
+        write_json(os.path.join(ddir, "meta.json"), meta)  # written last = drop is complete
+        # contact sheet cropped around the union of all detected boxes
+        boxes = [f["bbox"] for f in meta["frames"] if f["bbox"]]
+        crops = bgr
+        if boxes:
+            x0 = max(0, min(b[0] for b in boxes) - 40)
+            x1 = min(bgr[0].shape[1], max(b[0] + b[2] for b in boxes) + 40)
+            crops = [im[:, x0:x1] for im in bgr]
+        # show at most 16 frames: the ones where the object was detected, evenly sampled
+        idx = [i for i, f in enumerate(meta["frames"]) if f["bbox"]] or list(range(len(crops)))
+        idx = [idx[j] for j in np.linspace(0, len(idx) - 1, min(16, len(idx))).astype(int)]
+        sheet = montage([crops[i] for i in idx], cols=min(8, len(idx)), width=160,
+                        labels=[f"{i} a={meta['frames'][i]['area']}" for i in idx])
+        cv2.imwrite(os.path.join(ddir, "preview.jpg"), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        writer.last_preview = (os.path.basename(ddir), sheet)
+        writer.preview_version += 1
+    writer.submit(job)
+
+
+# --------------------------------------------------------------------------
+# Session bookkeeping
+# --------------------------------------------------------------------------
+def load_labels(path):
+    labels = []
+    with open(path) as f:
+        for line in f:
+            line = line.split("#")[0].strip()
+            if line:
+                labels.append(line)
+    return labels
+
+
+def next_index(folder, prefix):
+    """Next free running number for files/folders named <prefix>_NNNN."""
+    if not os.path.isdir(folder):
+        return 0
+    nums = []
+    for n in os.listdir(folder):
+        stem = os.path.splitext(n)[0]
+        if stem.startswith(prefix + "_") and stem[len(prefix) + 1:].isdigit():
+            nums.append(int(stem[len(prefix) + 1:]))
+    return max(nums) + 1 if nums else 0
+
+
+def count_drops(session, label):
+    d = os.path.join(session, "drops", label)
+    if not os.path.isdir(d):
+        return 0
+    return sum(os.path.isfile(os.path.join(d, x, "meta.json")) for x in os.listdir(d))
+
+
+put_text = draw_text  # see marble_io.draw_text
+
+
+HELP = __doc__.split("Keys in the live window (press h to show them on screen):")[1].strip("\n").splitlines()
+
+
+# --------------------------------------------------------------------------
+# Main loop
+# --------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--session", default=None, help="session folder name under data/ (default: today's date). "
+                    "Re-using a name continues that session.")
+    ap.add_argument("--data", default=os.path.join(HERE, "data"))
+    ap.add_argument("--labels", default=os.path.join(HERE, "labels.txt"))
+    ap.add_argument("--sim", action="store_true", help="simulated camera, no hardware needed")
+    ap.add_argument("--emulate", action="store_true", help="use the pylon camera emulator")
+    ap.add_argument("--info", action="store_true", help="print camera info/settings and exit")
+    ap.add_argument("--serial", default=None, help="camera serial number if several are connected")
+    ap.add_argument("--load-pfs", default=None, help="load a saved camera.pfs first (reproduce a setup)")
+    ap.add_argument("--pixel-format", default=None, help="e.g. BayerRG8 (default: first 8-bit Bayer, else Mono8)")
+    ap.add_argument("--exposure", type=float, default=None, help="exposure time in microseconds (default 200)")
+    ap.add_argument("--gain", type=float, default=None, help="gain in dB (default 0)")
+    ap.add_argument("--fps", type=float, default=None, help="fixed frame rate (default: maximum)")
+    ap.add_argument("--width", type=int, default=None, help="sensor AOI width (smaller = faster)")
+    ap.add_argument("--height", type=int, default=None, help="sensor AOI height (smaller = faster)")
+    ap.add_argument("--offset-x", type=int, default=None)
+    ap.add_argument("--offset-y", type=int, default=None)
+    ap.add_argument("--roi", type=int, nargs=4, default=None, metavar=("X", "Y", "W", "H"),
+                    help="detection ROI in image pixels (instead of drawing it with o)")
+    ap.add_argument("--pre", type=int, default=5, help="frames kept before the trigger")
+    ap.add_argument("--post", type=int, default=5, help="quiet frames that end a passage")
+    ap.add_argument("--merge", type=float, default=0.6, help="seconds: a re-trigger within this gap "
+                    "(bounce, roll-back) is stored in the SAME drop")
+    ap.add_argument("--max-frames", type=int, default=300, help="cap per drop (something stuck in view)")
+    ap.add_argument("--record-seconds", type=float, default=4.0, help="length of continuous recording (key r)")
+    ap.add_argument("--headless", type=float, default=0, help="no window, run N seconds armed (testing)")
+    args = ap.parse_args()
+
+    if args.emulate:
+        os.environ["PYLON_CAMEMU"] = "1"
+    cam = SimCamera(args) if args.sim else BaslerCamera(args)
+
+    if args.info:
+        print(f"Camera: {cam.model}  serial {cam.serial}  pixel format {cam.pixel_format}")
+        for k, v in cam.settings().items():
+            print(f"  {k:32s} {v}")
+        if not args.sim:
+            print("  available pixel formats:", list(cam.cam.PixelFormat.Symbolics))
+        t0, n = time.time(), 0
+        while time.time() - t0 < 2:
+            n += cam.grab()[0] is not None
+        print(f"  measured frame rate over 2 s: {n / 2:.1f} fps, lost frames: {cam.skipped}")
+        cam.close()
+        return
+
+    labels = load_labels(args.labels)
+    session = os.path.join(args.data, args.session or datetime.date.today().strftime("%Y%m%d"))
+    os.makedirs(session, exist_ok=True)
+    sess_file = os.path.join(session, "session.json")
+    sess = read_json(sess_file) if os.path.isfile(sess_file) else {}
+
+    first, info = None, None
+    while first is None:
+        first, info = cam.grab()
+    pixfmt = cam.pixel_format
+    demosaic_as = sess.get("demosaic_as", pixfmt) if pixfmt.startswith("Bayer") else pixfmt
+    det = DropDetector(first.shape, thresh=sess.get("thresh", 25), min_area=sess.get("min_area", 15),
+                       roi=args.roi or (sess.get("roi") if sess.get("frame_shape") == list(first.shape) else None),
+                       bayer=pixfmt.startswith("Bayer"))
+    writer = Writer()
+
+    def save_session(pfs=False):
+        sess.update(dict(camera_model=cam.model, camera_serial=cam.serial, pixel_format=pixfmt,
+                         demosaic_as=demosaic_as, frame_shape=list(first.shape), roi=det.roi,
+                         thresh=det.thresh, min_area=det.min_area, detector_scale=det.scale,
+                         camera=cam.settings(), updated=datetime.datetime.now().isoformat(timespec="seconds"),
+                         args={k: v for k, v in vars(args).items() if k not in ("data",)}))
+        write_json(sess_file, sess)
+        if pfs:  # pauses the stream, so only at start and at quit
+            cam.save_pfs(os.path.join(session, "camera.pfs"))
+
+    def grab_burst(n):
+        out = []
+        while len(out) < n:
+            f, _ = cam.grab()
+            if f is not None:
+                out.append(f)
+        return out
+
+    bg_counter = [-1]
+
+    def capture_background():
+        frames = grab_burst(15)
+        det.set_background(frames)
+        bdir = os.path.join(session, "background")
+        os.makedirs(bdir, exist_ok=True)
+        med = np.median(np.stack(frames), axis=0).astype(np.uint8)
+        # the file is written later by the writer thread, so count here (quick repeated b presses)
+        idx = bg_counter[0] = max(bg_counter[0] + 1, next_index(bdir, "bg"))
+        writer.submit(lambda: cv2.imwrite(os.path.join(bdir, f"bg_{idx:03d}.png"), med, PNG))
+        print(f"  background captured (bg_{idx:03d}.png)")
+
+    capture_background()
+    save_session(pfs=True)
+
+    li = 0
+    counts = {lb: count_drops(session, lb) for lb in labels}
+    armed = bool(args.headless)
+    show_help, zoom = False, False
+    pre = collections.deque(maxlen=args.pre)
+    event, quiet, gap_until, segments = None, 0, None, 0
+    recording = None
+    last_saved = []  # stack of saved drop dirs (for undo)
+    used_idx = {}  # label -> last drop number handed out in this run
+    stats = collections.deque(maxlen=200)
+    last_area, last_bbox, latest = 0, None, first
+    t_last_show, t_start, preview_seen = 0.0, time.time(), 0
+    status_msg, status_until = "", 0.0
+    win = "capture  (h = help)"
+    if not args.headless:
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win, 1100, 800)
+
+    def flash(msg, secs=2.5):
+        nonlocal status_msg, status_until
+        status_msg, status_until = msg, time.time() + secs
+        print(" ", msg)
+
+    def finish_event():
+        nonlocal event
+        label = labels[li]
+        ldir = os.path.join(session, "drops", label)
+        # the folder is created later by the writer thread, so also remember the numbers
+        # handed out in this run (two quick drops must never get the same number)
+        idx = max(next_index(ldir, label), used_idx.get(label, -1) + 1)
+        used_idx[label] = idx
+        ddir = os.path.join(ldir, f"{label}_{idx:04d}")
+        frames_meta = []
+        for i, (_, inf) in enumerate(event):
+            inf["file"] = f"f{i:03d}.png"
+            frames_meta.append(inf)
+        meta = dict(label=label, drop_id=os.path.basename(ddir), session=os.path.basename(session),
+                    time=datetime.datetime.now().isoformat(timespec="milliseconds"),
+                    pixel_format=pixfmt, demosaic_as=demosaic_as, segments=segments,
+                    n_frames=len(event), roi=det.roi, thresh=det.thresh, min_area=det.min_area,
+                    exposure_us=cam.exposure, gain=cam.gain, camera_model=cam.model, frames=frames_meta)
+        save_drop(writer, ddir, event, meta, demosaic_as)
+        counts[label] = counts.get(label, 0) + 1
+        last_saved.append((label, ddir))
+        flash(f"saved {meta['drop_id']}  ({len(event)} frames, {segments} segment{'s' if segments > 1 else ''})")
+        event = None
+
+    try:
+        while True:
+            raw, info = cam.grab()
+            now = time.time()
+            if raw is None:
+                if event is not None and gap_until and now > gap_until:
+                    finish_event()
+                continue
+            stats.append(now)
+            latest = raw
+            area, bbox, small = det.measure(raw)
+            last_area, last_bbox = area, bbox if bbox else last_bbox
+            info.update(host_t=round(now - t_start, 6), area=area, bbox=bbox)
+
+            # ---- continuous recording (key r)
+            if recording is not None:
+                recording["frames"].append((raw, dict(info)))
+                if now >= recording["until"] or len(recording["frames"]) >= 3000:
+                    rdir, rec = recording["dir"], recording["frames"]
+                    for i, (_, inf) in enumerate(rec):
+                        inf["file"] = f"f{i:04d}.png"
+
+                    def job(rdir=rdir, rec=rec):
+                        os.makedirs(rdir, exist_ok=True)
+                        for r_, inf_ in rec:
+                            cv2.imwrite(os.path.join(rdir, inf_["file"]), r_, PNG)
+                        write_json(os.path.join(rdir, "meta.json"), dict(
+                            pixel_format=pixfmt, demosaic_as=demosaic_as, label=labels[li],
+                            exposure_us=cam.exposure, gain=cam.gain, frames=[i_ for _, i_ in rec]))
+                    writer.submit(job)
+                    flash(f"recording saved: {os.path.basename(rdir)} ({len(rec)} frames)")
+                    recording = None
+
+            # ---- drop state machine
+            triggered = area >= det.min_area
+            if event is None:
+                if armed and triggered:
+                    event, quiet, gap_until, segments = list(pre) + [(raw, info)], 0, None, 1
+                else:
+                    pre.append((raw, info))
+                    if not triggered:
+                        det.adapt(small)
+            elif gap_until is None:  # inside a passage
+                event.append((raw, info))
+                quiet = 0 if triggered else quiet + 1
+                if quiet >= args.post or len(event) >= args.max_frames:
+                    if len(event) >= args.max_frames:
+                        flash("max frames reached: something stuck in view? press b when empty", 4)
+                        finish_event()
+                    else:
+                        gap_until = now + args.merge
+                        pre.clear()
+            else:  # passage over, waiting a moment in case it comes back (bounce)
+                if triggered:
+                    event += list(pre) + [(raw, info)]
+                    quiet, gap_until, segments = 0, None, segments + 1
+                else:
+                    pre.append((raw, info))
+                    if now > gap_until:
+                        finish_event()
+                        pre.clear()
+
+            # ---- headless test mode
+            if args.headless:
+                if now - t_start > args.headless:
+                    break
+                continue
+
+            # ---- display (~25 Hz, the grab loop runs at full camera speed)
+            if now - t_last_show < 0.04:
+                continue
+            t_last_show = now
+            disp = to_bgr(latest, demosaic_as)
+            x, y, w, h = det.roi
+            # focus = variance of the Laplacian inside the ROI (higher = sharper, lab 2/4)
+            g = cv2.cvtColor(disp[y:y + h, x:x + w], cv2.COLOR_BGR2GRAY)
+            sharp = cv2.Laplacian(g, cv2.CV_64F).var()
+            sat = 100.0 * np.count_nonzero(g >= 250) / g.size  # over-exposed pixels
+            if zoom:
+                disp = disp[y:y + h, x:x + w].copy()
+                x, y = 0, 0
+            if not zoom:
+                cv2.rectangle(disp, (x, y), (x + w, y + h), (255, 200, 0), 2)
+            if last_bbox and not zoom:
+                bx, by, bw, bh = last_bbox
+                cv2.rectangle(disp, (bx, by), (bx + bw, by + bh), (0, 0, 255), 2)
+            scale = 1100 / disp.shape[1] if disp.shape[1] > 1100 and not zoom else 1.0
+            if scale != 1.0:
+                disp = cv2.resize(disp, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            fps = (len(stats) - 1) / (stats[-1] - stats[0]) if len(stats) > 1 else 0
+            lines = [
+                f"[{li + 1}] {labels[li]}   drops: {counts.get(labels[li], 0)}   "
+                f"{'ARMED' if armed else 'disarmed (SPACE)'}{'   REC' if recording else ''}",
+                f"exp {cam.exposure:.0f} us   gain {cam.gain:.1f}   {fps:.0f} fps   lost {cam.skipped}   "
+                f"errors {getattr(cam, 'errors', 0)}   "
+                f"queue {writer.q.qsize()}",
+                f"fg area {last_area} (min {det.min_area})   thresh {det.thresh}   "
+                f"focus {sharp:.0f}   brightness {g.mean():.0f} (aim 170-200)   saturated {sat:.1f}%",
+            ]
+            put_text(disp, lines, color=(0, 0, 255) if armed else (0, 255, 0))
+            if status_msg and now < status_until:
+                put_text(disp, [status_msg], org=(10, disp.shape[0] - 16), color=(0, 255, 255))
+            if show_help:
+                put_text(disp, [ln.strip() for ln in HELP], org=(10, 110), scale=0.5, color=(255, 255, 255))
+            cv2.imshow(win, disp)
+            if writer.preview_version != preview_seen and writer.last_preview:
+                preview_seen = writer.preview_version
+                cv2.imshow("last drop", writer.last_preview[1])
+
+            key = cv2.waitKey(1) & 0xFF
+            if key == 255:
+                continue
+            ch = chr(key)
+            if key in (27, ord("q")):
+                break
+            elif ch in "1234567890":
+                i = (int(ch) - 1) % 10
+                if i < len(labels):
+                    li = i
+            elif ch == "]":
+                li = (li + 1) % len(labels)
+            elif ch == "[":
+                li = (li - 1) % len(labels)
+            elif ch == " ":
+                armed = not armed
+                det.adapt(small, 1.0)
+            elif ch == "u":
+                if last_saved:
+                    lb, d = last_saved.pop()
+                    writer.submit(lambda d=d: shutil.rmtree(d, ignore_errors=True))
+                    counts[lb] -= 1
+                    flash(f"deleted {os.path.basename(d)}")
+                else:
+                    flash("nothing to undo")
+            elif ch == "b":
+                capture_background()
+                flash("new background")
+            elif ch == "o":
+                big = to_bgr(latest, demosaic_as)
+                s = min(1.0, 1000 / big.shape[1], 750 / big.shape[0])  # must fit on a laptop screen
+                r = cv2.selectROI("draw ROI, ENTER = ok, c = cancel",
+                                  cv2.resize(big, None, fx=s, fy=s), showCrosshair=False)
+                cv2.destroyWindow("draw ROI, ENTER = ok, c = cancel")
+                if r[2] > 8 and r[3] > 8:
+                    k = det.scale
+                    det.roi = [int(v / s) // k * k for v in r]
+                    save_session()
+                    flash(f"ROI = {det.roi}")
+            elif ch == "s":
+                sdir = os.path.join(session, "stills")
+                os.makedirs(sdir, exist_ok=True)
+                idx = next_index(sdir, labels[li])
+                p = os.path.join(sdir, f"{labels[li]}_{idx:03d}.png")
+                im = latest.copy()
+                writer.submit(lambda p=p, im=im: cv2.imwrite(p, im, PNG))
+                flash(f"still saved: {os.path.basename(p)}")
+            elif ch == "r" and recording is None:
+                cdir = os.path.join(session, "continuous")
+                idx = next_index(cdir, "rec") if os.path.isdir(cdir) else 0
+                recording = dict(dir=os.path.join(cdir, f"rec_{idx:03d}"), frames=[],
+                                 until=now + args.record_seconds)
+                os.makedirs(recording["dir"], exist_ok=True)  # reserve the number
+                flash(f"recording {args.record_seconds:.0f} s ...")
+            # No Shift combinations: the window does not report Shift, so "E" arrived as "e".
+            # Key = more, the key below it on the keyboard = less.
+            elif ch in "ed":
+                cam.set_exposure(cam.exposure * (1.25 if ch == "e" else 0.8))
+                flash(f"exposure {cam.exposure:.0f} us")
+            elif ch in "gv":
+                cam.set_gain(cam.gain + (1 if ch == "g" else -1))
+                flash(f"gain {cam.gain:.1f} dB")
+            elif ch in "ik":
+                det.thresh = max(3, det.thresh + (2 if ch == "i" else -2))
+                flash(f"trigger threshold {det.thresh}")
+            elif ch in "az":
+                det.min_area = max(2, int(det.min_area * 1.25) + 1 if ch == "a" else int(det.min_area * 0.8))
+                flash(f"minimum blob area {det.min_area}")
+            elif ch == "w":
+                cam.white_balance_once()
+                flash("auto white balance once")
+            elif ch == "c" and pixfmt.startswith("Bayer"):
+                pats = [p + "8" for p in BAYER_CODES]
+                demosaic_as = pats[(pats.index(demosaic_as) + 1) % 4] if demosaic_as in pats else pats[0]
+                flash(f"displaying as {demosaic_as}")
+            elif ch == "f":
+                zoom = not zoom
+            elif ch == "h":
+                show_help = not show_help
+            if ch in "edgvikazwc":
+                save_session()
+    finally:
+        if event is not None:
+            finish_event()
+        print("saving session settings, finishing writes ...")
+        save_session(pfs=True)
+        writer.q.join()
+        cam.close()
+        cv2.destroyAllWindows()
+        print("drops per label:", {k: v for k, v in counts.items() if v})
+        print("session folder:", session)
+
+
+if __name__ == "__main__":
+    main()
+
+=================== check_session.py ===================
+"""Quality check of a capture session: is every drop usable?
+
+For every drop it measures the marble on the frames whose centre lies in the
+middle band of the image (the bottom of the disc is darker and gives widths that
+are too small), and flags anything suspicious:
+  - more than 20 frames or more than one segment (bounce, stuck object, double drop)
+  - no full marble frame in the middle band
+  - two objects in the same frame
+  - something already in view in the first frame (pile, stuck marble)
+  - width more than 4 % away from the type's median
+
+Output in <session>/review/: check.csv (one row per drop) and
+sheet_<label>.jpg (crop of the most central frame of every drop, for a visual check).
+
+    python check_session.py data/main
+"""
+import argparse
+import csv
+import glob
+import os
+
+import cv2
+import numpy as np
+
+from marble_io import load_drop, to_bgr
+
+MID_BAND = (205, 1005)      # marble-centre y range used for the width (AOI 800x1440)
+K_OPEN = np.ones((7, 7), np.uint8)
+K_CLOSE = np.ones((21, 21), np.uint8)
+
+
+def blobs(img, bg, min_area=3000):
+    """Objects in img that differ from the background bg: list of (stats, centroid, mask)."""
+    d = np.abs(img.astype(np.float32) - bg).max(2)
+    d = cv2.GaussianBlur(d, (0, 0), 4)
+    m = (d > np.median(d) + 25).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, K_OPEN)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, K_CLOSE)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(m)
+    return [(st[i], cen[i], lab == i) for i in range(1, n) if st[i, 4] > min_area]
+
+
+def check_drop(drop_dir, session_bg):
+    meta, frames = load_drop(drop_dir)
+    h = frames[0].shape[0]
+    empty = [f for f, fm in zip(frames, meta["frames"]) if fm["area"] == 0]
+    bg = np.median(np.stack(empty[:8]), 0).astype(np.float32) if len(empty) >= 3 else session_bg
+    pre_area = sum(int(b[0][4]) for b in blobs(frames[0], session_bg))
+
+    widths, colours, multi, best = [], [], 0, None
+    for f in frames:
+        full = [b for b in blobs(f, bg) if b[0][1] > 2 and b[0][1] + b[0][3] < h - 2]
+        if len(full) > 1:
+            multi += 1
+        for st, c, mask in full:
+            cy = c[1]
+            if MID_BAND[0] <= cy <= MID_BAND[1] and 150 < st[2] < 300:
+                widths.append(int(st[2]))
+                colours.append(f[mask].astype(np.float32).mean(0))
+                dist = abs(cy - (MID_BAND[0] + MID_BAND[1]) / 2)
+                if best is None or dist < best[0]:
+                    cx, cyi, pad = int(st[0] + st[2] // 2), int(cy), 150
+                    big = cv2.copyMakeBorder(f, pad, pad, pad, pad, cv2.BORDER_CONSTANT)
+                    best = (dist, big[cyi:cyi + 2 * pad, cx:cx + 2 * pad])
+    col = np.median(colours, 0) if colours else [np.nan] * 3
+    row = dict(type=meta["label"], drop=os.path.basename(drop_dir),
+               time=meta["time"][11:19], n_frames=meta["n_frames"], segments=meta["segments"],
+               n_mid=len(widths), width=float(np.median(widths)) if widths else np.nan,
+               wspread=(max(widths) - min(widths)) if widths else np.nan,
+               multi=multi, pre_area=pre_area, B=col[0], G=col[1], R=col[2])
+    return row, (best[1] if best else None)
+
+
+def flags(row, type_median):
+    f = []
+    if row["n_frames"] > 20:
+        f.append(f"frames={row['n_frames']}")
+    if row["segments"] > 1:
+        f.append(f"segments={row['segments']}")
+    if row["n_mid"] == 0:
+        f.append("no middle-band frame")
+    if row["multi"]:
+        f.append(f"2 objects in {row['multi']} frame(s)")
+    if row["pre_area"]:
+        f.append("object in view before the drop")
+    w = row["width"]
+    if w == w and abs(w - type_median) / type_median > 0.04:
+        f.append(f"width {w:.0f} px ({(w / type_median - 1) * 100:+.1f} %)")
+    return "; ".join(f)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("session", help="session folder, e.g. data/main")
+    args = ap.parse_args()
+
+    out = os.path.join(args.session, "review")
+    os.makedirs(out, exist_ok=True)
+    bg_raw = cv2.imread(sorted(glob.glob(os.path.join(args.session, "background", "bg_*.png")))[0],
+                        cv2.IMREAD_UNCHANGED)
+    session_bg = to_bgr(bg_raw, "BayerRG8").astype(np.float32)
+
+    rows, crops = [], {}
+    for tdir in sorted(glob.glob(os.path.join(args.session, "drops", "*"))):
+        for dd in sorted(glob.glob(os.path.join(tdir, "*"))):
+            if not os.path.exists(os.path.join(dd, "meta.json")):
+                continue
+            row, crop = check_drop(dd, session_bg)
+            rows.append(row)
+            if crop is not None:
+                crop = crop.copy()
+                cv2.putText(crop, row["drop"][-4:], (5, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+                crops.setdefault(row["type"], []).append(cv2.resize(crop, (150, 150)))
+
+    for t in sorted({r["type"] for r in rows}):
+        g = [r for r in rows if r["type"] == t]
+        med = float(np.nanmedian([r["width"] for r in g]))
+        for r in g:
+            r["flags"] = flags(r, med)
+        bad = [r for r in g if r["flags"]]
+        print(f"{t}: {len(g)} drops, median width {med:.1f} px, flagged {len(bad)}")
+        for r in bad:
+            print(f"    {r['drop']}  {r['flags']}")
+
+    with open(os.path.join(out, "check.csv"), "w", newline="") as fh:
+        wr = csv.DictWriter(fh, rows[0].keys())
+        wr.writeheader()
+        wr.writerows(rows)
+    for t, cs in crops.items():
+        cs = cs + [np.zeros_like(cs[0])] * (-len(cs) % 10)
+        sheet = np.vstack([np.hstack(cs[i:i + 10]) for i in range(0, len(cs), 10)])
+        cv2.imwrite(os.path.join(out, f"sheet_{t}.jpg"), sheet, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    print(f"written: {out}/check.csv and sheet_<label>.jpg")
+
+
+if __name__ == "__main__":
+    main()
+
+=================== evaluate.py ===================
+"""Evaluate an inspection log (runs/<run>/inspection_log.csv) against its ground truth.
+
+The ground truth column is written by inspect_marbles.py but never used by the analysis;
+this script is the only place where it is compared with the results.
+
+Expected decision per ground truth:
+    one of the 8 types (approved, in tolerance) -> accept, with that type
+    oversize                                    -> reject_size
+    foreign                                     -> reject_foreign
+Error types are counted separately (Stage 2): wrong type, false reject (size / foreign),
+false accept (oversize / foreign accepted), foreign rejected only for size, and
+missed / duplicate passages (number of trials vs the number of objects dropped).
+
+    python evaluate.py runs/stage1                     # expected count from the replay list, if any
+    python evaluate.py runs/stage1 --expected 80       # live: number of objects that were dropped
+    python evaluate.py runs/stage3 --stage3 t5_teal_solid
+"""
+import argparse
+import collections
+import csv
+import glob
+import json
+import os
+
+import numpy as np
+
+
+def expected_decision(gt):
+    return {"oversize": "reject_size", "foreign": "reject_foreign"}.get(gt, "accept")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("run", help="run folder (with inspection_log.csv)")
+    ap.add_argument("--expected", type=int, default=None, help="objects dropped (for missed / duplicates)")
+    ap.add_argument("--stage3", default=None, help="type used for the 299-item test")
+    args = ap.parse_args()
+
+    with open(os.path.join(args.run, "inspection_log.csv")) as fh:
+        rows = list(csv.DictReader(fh))
+    if args.expected is None:  # replay: the run file lists the replayed drops
+        runs = sorted(glob.glob(os.path.join(args.run, "run_*.json")))
+        n = 0
+        for r in runs:
+            with open(r) as fh:
+                n += len(json.load(fh).get("replay_drops") or [])
+        args.expected = n or None
+    out = [f"evaluation of {args.run}: {len(rows)} trials"]
+
+    # ---- one result per passage
+    if args.expected is not None:
+        diff = len(rows) - args.expected
+        out.append(f"objects dropped {args.expected}, results {len(rows)}: "
+                   + ("OK, exactly one result per object" if diff == 0 else
+                      f"{-diff} MISSED" if diff < 0 else f"{diff} DUPLICATE/EXTRA results"))
+        srcs = collections.Counter(r["source"] for r in rows if r["source"] not in ("", "live"))
+        dups = {s: c for s, c in srcs.items() if c > 1}
+        if dups:
+            out.append(f"  replayed drops with more than one result: {dups}")
+    no_gt = [r for r in rows if not r["ground_truth"]]
+    if no_gt:
+        out.append(f"trials without ground truth (not evaluated): {len(no_gt)}")
+    rows = [r for r in rows if r["ground_truth"]]
+
+    # ---- per ground-truth class
+    errs = collections.Counter()
+    per = collections.defaultdict(lambda: collections.Counter())
+    examples = collections.defaultdict(list)
+    for r in rows:
+        gt, dec, pred = r["ground_truth"], r["decision"], r["pred_type"]
+        exp = expected_decision(gt)
+        c = per[gt]
+        c["n"] += 1
+        known = exp == "accept"
+        if known:
+            c["type_ok"] += pred == gt
+            if dec == "accept" and pred != gt:
+                e = "wrong type (accepted as another type)"
+            elif dec == "reject_size":
+                e = "false reject: out of size" + ("" if pred == gt else " (and wrong type)")
+            elif dec == "reject_foreign":
+                e = "false reject: foreign"
+            else:
+                e = None
+        elif gt == "oversize":
+            e = {"accept": "false accept: oversize accepted",
+                 "reject_foreign": "oversize rejected as foreign (still rejected)"}.get(dec)
+        else:
+            e = {"accept": "false accept: foreign accepted",
+                 "reject_size": "foreign rejected as out of size (still rejected)"}.get(dec)
+        if e:
+            errs[e] += 1
+            c["errors"] += 1
+            examples[e].append(f"{r['trial_id']} ({gt} -> {pred}, {r['diameter_mm']} mm, {r['decision']})")
+        c[dec] += 1
+    out.append("\nper ground truth:   n  type-correct  accept  reject_size  reject_foreign  errors   diameter mm (mean +- sd)")
+    for gt in sorted(per):
+        c = per[gt]
+        d = [float(r["diameter_mm"]) for r in rows if r["ground_truth"] == gt and r["diameter_mm"] != "nan"]
+        tc = f"{c['type_ok']:4d}" if expected_decision(gt) == "accept" else "   -"
+        out.append(f"  {gt:18s} {c['n']:3d}     {tc}     {c['accept']:4d}     {c['reject_size']:4d}        "
+                   f"{c['reject_foreign']:4d}       {c['errors']:3d}    "
+                   + (f"{np.mean(d):6.2f} +- {np.std(d):4.2f}" if d else ""))
+    out.append("\nerrors by type:" + ("  none" if not errs else ""))
+    for e, n in errs.most_common():
+        out.append(f"  {e}: {n}")
+        for x in examples[e][:10]:
+            out.append(f"      {x}")
+    known = [r for r in rows if expected_decision(r["ground_truth"]) == "accept"]
+    if known:
+        ok = sum(r["pred_type"] == r["ground_truth"] for r in known)
+        out.append(f"\nStage 1 criterion (correct type for every known marble): {ok}/{len(known)} "
+                   + ("PASS" if ok == len(known) and (args.expected is None or args.expected == len(rows)) else "FAIL"))
+    stage2_bad = sum(n for e, n in errs.items() if "still rejected" not in e)
+    out.append(f"Stage 2 criterion (every decision right): {len(rows) - stage2_bad}/{len(rows)} "
+               + ("PASS" if stage2_bad == 0 else "FAIL"))
+    ms = [float(r["processing_ms"]) for r in rows]
+    if ms:
+        out.append(f"processing time per object: median {np.median(ms):.0f} ms, max {np.max(ms):.0f} ms")
+    if args.stage3:
+        s3 = [r for r in rows if r["ground_truth"] == args.stage3]
+        fr = sum(r["decision"] != "accept" for r in s3)
+        n = len(s3)
+        bound = 1 - 0.05 ** (1 / n) if n and fr == 0 else float("nan")
+        out.append(f"\nStage 3 ({args.stage3}): {n} trials, false rejects {fr}"
+                   + (f" -> one-sided 95 % upper bound of the false-reject rate {bound * 100:.2f} %"
+                      if fr == 0 and n else "") + ("  PASS" if fr == 0 and n >= 299 else "  (needs 299 and 0 false rejects)"))
+    text = "\n".join(out)
+    print(text)
+    with open(os.path.join(args.run, "evaluation.txt"), "w") as fh:
+        fh.write(text + "\n")
+
+
+if __name__ == "__main__":
+    main()
+
+=================== inspect_marbles.py ===================
+"""Real-time free-fall marble inspection: one result per passing object + inspection log.
+
+    PY=~/uni/STB600/STB600/bin/python
+    $PY inspect_marbles.py --run stage1                  # live Basler camera, frozen v1 settings
+    $PY inspect_marbles.py --replay data/test --run replay_test     # offline: saved drops, no camera
+    $PY inspect_marbles.py --replay data/test --shuffle --realtime --show   # replay like a live demo
+
+How it works (one loop, three threads):
+  grab loop    every camera frame goes through the same DropDetector as capture.py
+               (shrunk colour image vs background inside the ROI). A passage starts at the
+               first changed frame (5 frames before it are kept: they are the empty background
+               for the measurement) and ends after 5 quiet frames + a 0.6 s wait; an object that
+               re-appears within those 0.6 s (bounce) belongs to the SAME passage. So every
+               passage gives exactly one trial: no duplicates, and nothing is missed while the
+               loop keeps up with the camera (lost frames are counted and shown).
+  analysis     worker thread: marble_vision.analyse_drop (segmentation, width, features) and the
+               frozen model (train.py: type, diameter in mm, size check, foreign check),
+               then one row is appended to the inspection log (CSV, flushed at once).
+  writer       saves the raw frames + a crop of every trial (so every result can be reviewed).
+
+Ground truth for the evaluation is NEVER given to the analysis: in live mode the operator
+selects it with the keys (it is only written into the log), in replay mode it comes from the
+folder name of the replayed drop.
+
+Keys (live window):  1..8 ground truth = type 1..8   9 = oversize   0 = foreign   - = not given
+                     b new background (scene empty!)   p pause/resume detection
+                     q twice = quit   (the program must not be restarted during the demonstration)
+"""
+import argparse
+import collections
+import csv
+import datetime
+import glob
+import json
+import os
+import queue
+import random
+import sys
+import threading
+import time
+
+import cv2
+import joblib
+import numpy as np
+
+import marble_vision as mv
+from capture import BaslerCamera, DropDetector, Writer
+from marble_io import draw_text, to_bgr, write_json
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_MODEL = os.path.join(HERE, "model", "marble_model_v1.joblib")
+ROI = [192, 124, 408, 1248]          # detection ROI of the frozen v1 setup (x, y, w, h)
+FPS = 104.35                         # camera frame rate of the v1 setup (replay timing)
+PNG = [cv2.IMWRITE_PNG_COMPRESSION, 1]
+LOG_FIELDS = ["trial_id", "timestamp", "ground_truth", "pred_type", "diameter_mm", "size_min_mm", "size_max_mm",
+              "size_result", "foreign_result", "decision", "processing_ms", "best_match", "p_type",
+              "width_px", "n_frames", "n_used_frames", "segments", "note", "model_version", "settings_version",
+              "images", "source"]
+TRUTH_KEYS = {"9": "oversize", "0": "foreign", "-": ""}
+
+
+# --------------------------------------------------------------------------
+# Detection of a passing object (moving!)
+# --------------------------------------------------------------------------
+class MotionDetector(DropDetector):
+    """capture.py's DropDetector plus a motion test.
+
+    A pixel counts as "object" only if it differs from the background AND from the previous
+    frame. A falling marble moves about 400 px from one frame to the next, so it always
+    passes; a static change of the scene (light switched, shadow, object left lying in view)
+    does not move, so it does not trigger a passage, and the background slowly adapts to it.
+    Without this test such a change would trigger forever and merge the following drops."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.prev = None
+
+    def measure(self, raw):
+        s = self.small(raw)
+        if self.bg is None:
+            self.bg = s.astype(np.float32)
+        prev, self.prev = self.prev, s
+        x, y, w, h = [v // self.scale for v in self.roi]
+        roi = s[y:y + h, x:x + w]
+        fg = cv2.absdiff(roi, self.bg[y:y + h, x:x + w].astype(np.uint8)).max(axis=2) > self.thresh
+        if prev is not None:
+            fg &= cv2.absdiff(roi, prev[y:y + h, x:x + w]).max(axis=2) > self.thresh
+        mask = cv2.morphologyEx(fg.astype(np.uint8), cv2.MORPH_OPEN, self.kernel)
+        area = int(cv2.countNonZero(mask))
+        bbox = None
+        if area >= self.min_area:
+            bx, by, bw, bh = cv2.boundingRect(mask)
+            k = self.scale
+            bbox = [(bx + x) * k, (by + y) * k, bw * k, bh * k]
+        return area, bbox, s
+
+
+# --------------------------------------------------------------------------
+# Offline replay: saved drops played back as a camera stream
+# --------------------------------------------------------------------------
+class ReplayCamera:
+    """Plays saved drop folders back frame by frame, like the camera would deliver them.
+
+    Between two drops it sends `gap` empty frames (the drop's own first frame, which is
+    empty), longer than the 0.6 s merge window, so each drop is one passage. The ground
+    truth of every drop is kept in a separate table (truth_for), never in the frames."""
+
+    def __init__(self, sources, shuffle=False, seed=0, limit=0, realtime=False, gap=90):
+        drops = []
+        for s in sources:
+            s = s.rstrip("/")
+            if os.path.isfile(os.path.join(s, "meta.json")):
+                drops.append(s)
+            else:
+                drops += sorted(os.path.dirname(p) for p in glob.glob(os.path.join(s, "drops", "*", "*", "meta.json")))
+        if shuffle:
+            random.Random(seed).shuffle(drops)
+        self.drops = drops[:limit] if limit else drops
+        self.model, self.serial, self.pixel_format = "ReplayCamera", "", "BayerRG8"
+        self.skipped, self.errors, self.exposure, self.gain = 0, 0, 764.0, 17.0
+        self.realtime, self.gap = realtime, gap
+        self.n, self.t0 = 0, time.time()
+        self.starts = []          # (first frame number, label, drop folder) of every replayed drop
+        self.done = False
+        self._it = self._frames()
+
+    def _frames(self):
+        lead_in = True
+        for d in self.drops:
+            with open(os.path.join(d, "meta.json")) as fh:
+                meta = json.load(fh)
+            raws = [cv2.imread(os.path.join(d, f["file"]), cv2.IMREAD_UNCHANGED) for f in meta["frames"]]
+            if lead_in:  # empty scene at the start: the program takes its background from it
+                lead_in = False
+                for _ in range(30):
+                    yield raws[0]
+            self.starts.append((self.n, meta["label"], os.path.relpath(d, HERE)))
+            for r in raws:
+                yield r
+            for _ in range(self.gap):
+                yield raws[0]
+        self.done = True
+
+    def truth_for(self, frame_no):
+        """Ground truth (label, source folder) of the drop that was playing at frame_no."""
+        lab, src = "", ""
+        for n0, lb, s in self.starts:
+            if n0 <= frame_no:
+                lab, src = lb, s
+        return lab, src
+
+    def grab(self):
+        try:
+            raw = next(self._it)
+        except StopIteration:
+            return None, None
+        self.n += 1
+        if self.realtime:
+            lag = self.n / FPS - (time.time() - self.t0)
+            if lag > 0:
+                time.sleep(lag)
+        return raw, {"frame_id": self.n - 1, "t": (self.n - 1) / FPS}
+
+    def settings(self):
+        return {"source": "replay", "drops": len(self.drops)}
+
+    def close(self):
+        pass
+
+
+class LiveCamera(BaslerCamera):
+    """The Basler camera with the frozen v1 settings (camera_v1_final.pfs, nothing overridden)."""
+
+    def __init__(self, pfs, serial=None, emulate=False):
+        if emulate:  # pylon's software camera emulator: only to test this code path without hardware
+            os.environ["PYLON_CAMEMU"] = "1"
+            pfs = None
+        a = argparse.Namespace(serial=serial, load_pfs=pfs, pixel_format=None if emulate else "BayerRG8", width=None, height=None,
+                               offset_x=None, offset_y=None, exposure=None, gain=None, fps=None)
+        super().__init__(a)
+        s = self.settings()
+        print(f"camera {self.model}: {s.get('Width')}x{s.get('Height')}, exposure {self.exposure:.0f} us, "
+              f"gain {self.gain:.1f} dB, {s.get('ResultingFrameRate', 0):.1f} fps")
+        if abs(self.exposure - 764) > 5 or abs(self.gain - 17) > 0.2 or s.get("Width") != 800 or s.get("Height") != 1440:
+            print("  WARNING: the camera is NOT at the frozen v1 settings: the calibration is not valid!")
+
+    def grab(self):
+        raw, info = super().grab()
+        if info is not None:
+            info["t"] = time.time()
+        return raw, info
+
+
+# --------------------------------------------------------------------------
+# Analysis + log
+# --------------------------------------------------------------------------
+class Inspector(threading.Thread):
+    """Worker thread: analyses finished passages in order and writes the inspection log."""
+
+    def __init__(self, model, run_dir, save_images, settings_version):
+        super().__init__(daemon=True)
+        self.model, self.run_dir, self.save_images = model, run_dir, save_images
+        self.settings_version = settings_version
+        self.q = queue.Queue()
+        self.writer = Writer()
+        self.fallback_bg = None
+        self.results = collections.deque(maxlen=12)  # (trial_id, result, crop) for the display
+        self.counts = collections.Counter()
+        self.n = 0
+        path = os.path.join(run_dir, "inspection_log.csv")
+        new = not os.path.exists(path)
+        self.n = 0 if new else sum(1 for _ in open(path)) - 1  # continue numbering in an existing run
+        self.log_fh = open(path, "a", newline="")
+        self.log = csv.DictWriter(self.log_fh, LOG_FIELDS)
+        if new:
+            self.log.writeheader()
+        self.start()
+
+    def submit(self, frames, infos, segments, truth, source, t_end):
+        self.q.put((frames, infos, segments, truth, source, t_end))
+
+    def run(self):
+        while True:
+            job = self.q.get()
+            try:
+                self.inspect(*job)
+            except Exception as e:  # one bad passage must never stop the inspection
+                import traceback
+                traceback.print_exc()
+                print("  ANALYSIS ERROR:", e)
+            self.q.task_done()
+
+    def inspect(self, frames, infos, segments, truth, source, t_end):
+        t0 = time.perf_counter()
+        self.n += 1
+        tid = f"{os.path.basename(self.run_dir)}-{self.n:04d}"
+        stamp = datetime.datetime.now().isoformat(timespec="milliseconds")
+        # --- analysis: ONLY the images (ground truth is not passed in)
+        res = mv.analyse_drop(frames, [i["bbox"] for i in infos], [i["area"] == 0 for i in infos],
+                              "BayerRG8", fallback_bg=self.fallback_bg)
+        r = self.model.predict(res["feats"], res["width_px"], res["height_px"])
+        ms = (time.perf_counter() - t0) * 1000
+        lb = r["best_match"]
+        cal = self.model.dref.get(lb)
+        note = "; ".join(x for x in [res["note"], "long passage (stuck object?)" if len(frames) >= 300 else "",
+                                     f"{segments} segments merged" if segments > 1 else ""] if x)
+        tdir = os.path.join(self.run_dir, "trials", tid)
+        row = dict(trial_id=tid, timestamp=stamp, ground_truth=truth, pred_type=r["pred_type"],
+                   diameter_mm=f"{r['diameter_mm']:.3f}", size_min_mm=f"{0.9 * cal:.3f}" if cal else "",
+                   size_max_mm=f"{1.1 * cal:.3f}" if cal else "", size_result=r["size_result"],
+                   foreign_result=r["foreign_result"], decision=r["decision"], processing_ms=f"{ms:.1f}",
+                   best_match=lb, p_type=f"{r['p_type']:.3f}", width_px=f"{res['width_px']:.1f}",
+                   n_frames=len(frames), n_used_frames=len(res["used"]), segments=segments, note=note,
+                   model_version=self.model.version, settings_version=self.settings_version,
+                   images=os.path.relpath(tdir, HERE) if self.save_images else (source or ""),
+                   source=source or "live")
+        self.log.writerow(row)
+        self.log_fh.flush()
+        os.fsync(self.log_fh.fileno())  # the record is on disk even if the PC crashes
+        # --- images: crop always, raw frames in live mode (replay: the source folder is referenced)
+        crop = res.get("crop")
+        os.makedirs(tdir, exist_ok=True)
+
+        def save(tdir=tdir, frames=frames, infos=infos, crop=crop, row=row):
+            if crop is not None:
+                cv2.imwrite(os.path.join(tdir, "crop.jpg"), crop, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if self.save_images:
+                for k, f in enumerate(frames):
+                    cv2.imwrite(os.path.join(tdir, f"f{k:03d}.png"), f, PNG)
+            write_json(os.path.join(tdir, "trial.json"), dict(
+                result=row, frames=[{k: v for k, v in i.items()} for i in infos],
+                analysis={k: v for k, v in res.items() if k in ("frames", "used", "width_px", "height_px", "note")},
+                scores={k: r[k] for k in ("z90", "knn", "unsure", "hw")}))
+        self.writer.submit(save)
+        self.counts[r["decision"]] += 1
+        self.results.appendleft((tid, row, crop))
+        gt = f"  [truth {truth}]" if truth else ""
+        print(f"{tid}  {r['pred_type']:18s} {r['diameter_mm']:6.2f} mm  {r['size_result']:12s} "
+              f"{r['decision']:15s} {ms:5.0f} ms{gt}" + (f"   ({note})" if note else ""), flush=True)
+
+    def close(self):
+        self.q.join()
+        self.writer.q.join()
+        self.log_fh.close()
+
+
+# --------------------------------------------------------------------------
+# Display
+# --------------------------------------------------------------------------
+COLOURS = {"accept": (0, 200, 0), "reject_size": (0, 140, 255), "reject_foreign": (0, 0, 255)}
+
+
+def render(raw, det, insp, status, truth):
+    img = to_bgr(raw, "BayerRG8")
+    x, y, w, h = det.roi
+    cv2.rectangle(img, (x, y), (x + w, y + h), (255, 200, 0), 2)
+    img = cv2.resize(img, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)      # 400 x 720
+    panel = np.full((img.shape[0], 520, 3), 30, np.uint8)
+    draw_text(panel, status + [f"ground truth for the next drop: {truth or '-'}  (keys 1-8, 9, 0, -)"],
+              org=(8, 22), scale=0.5, color=(255, 255, 255))
+    yy = 90
+    for k, (tid, row, crop) in enumerate(list(insp.results)[:5]):
+        c = COLOURS.get(row["decision"], (200, 200, 200))
+        if crop is not None:
+            sz = 120 if k == 0 else 90
+            panel[yy:yy + sz, 8:8 + sz] = cv2.resize(crop, (sz, sz))
+        else:
+            sz = 90 if k else 120
+        draw_text(panel, [tid, f"{row['pred_type']}", f"{row['diameter_mm']} mm  {row['size_result']}",
+                          f"{row['decision'].upper()}   {row['processing_ms']} ms"],
+                  org=(140, yy + 18), scale=0.55 if k == 0 else 0.45, color=c)
+        yy += sz + 12
+        if yy > panel.shape[0] - 100:
+            break
+    return np.hstack([img, panel])
+
+
+# --------------------------------------------------------------------------
+# Main loop
+# --------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--run", default=None, help="run name = folder under runs/ (default: date_time)")
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--pfs", default=os.path.join(HERE, "camera_v1_final.pfs"), help="frozen camera settings")
+    ap.add_argument("--serial", default=None)
+    ap.add_argument("--emulate", action="store_true", help="test with the pylon camera emulator (no real camera)")
+    ap.add_argument("--seconds", type=float, default=0, help="stop by itself after N seconds (testing)")
+    ap.add_argument("--no-window", action="store_true", help="no display window (testing)")
+    ap.add_argument("--replay", nargs="+", default=None, help="session folder(s) or drop folders to play back")
+    ap.add_argument("--shuffle", action="store_true", help="replay in random order (types mixed, like a demo)")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=0, help="replay only the first N drops")
+    ap.add_argument("--realtime", action="store_true", help="replay at the camera frame rate")
+    ap.add_argument("--show", action="store_true", help="show the window in replay mode")
+    ap.add_argument("--no-images", action="store_true", help="live: do not save the raw frames of each trial")
+    ap.add_argument("--truth", default="", help="ground truth label to start with (live)")
+    ap.add_argument("--pre", type=int, default=5, help="frames kept before the trigger")
+    ap.add_argument("--post", type=int, default=5, help="quiet frames that end a passage")
+    ap.add_argument("--merge", type=float, default=0.6, help="seconds: a re-trigger within this gap = same passage")
+    ap.add_argument("--max-frames", type=int, default=300)
+    args = ap.parse_args()
+
+    model = joblib.load(args.model)
+    replay = args.replay is not None
+    run = args.run or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    run_dir = os.path.join(HERE, "runs", run)
+    os.makedirs(run_dir, exist_ok=True)
+    cam = (ReplayCamera(args.replay, args.shuffle, args.seed, args.limit, args.realtime) if replay
+           else LiveCamera(args.pfs, args.serial, args.emulate))
+    settings_version = (f"{os.path.basename(args.pfs)}; ROI {' '.join(map(str, ROI))}; thresh 25; "
+                        f"pre {args.pre} post {args.post} merge {args.merge}s")
+    write_json(os.path.join(run_dir, f"run_{datetime.datetime.now():%Y%m%d_%H%M%S}.json"), dict(
+        started=datetime.datetime.now().isoformat(timespec="seconds"), mode="replay" if replay else "live",
+        model_version=model.version, settings_version=settings_version, camera=cam.settings(),
+        args={k: v for k, v in vars(args).items()},
+        replay_drops=[os.path.relpath(d, HERE) for d in cam.drops] if replay else None))
+    show = ((not replay) or args.show) and not args.no_window
+    print(f"run folder: {os.path.relpath(run_dir, HERE)}   model {model.version}   "
+          f"{'replay of %d drops' % len(cam.drops) if replay else 'LIVE'}")
+
+    # --- background: the scene must be empty when the program starts
+    first = []
+    while len(first) < 15:
+        raw, info = cam.grab()
+        if raw is not None:
+            first.append(raw)
+    det = MotionDetector(first[0].shape, thresh=25, min_area=15, roi=ROI, bayer=True)
+    det.set_background(first)
+    insp = Inspector(model, run_dir, save_images=not replay and not args.no_images,
+                     settings_version=settings_version)
+    insp.fallback_bg = np.median(np.stack(first), axis=0).astype(np.uint8)
+
+    truth = args.truth
+    pre = collections.deque(maxlen=args.pre)
+    event, quiet, gap_until, segments, ev_start = None, 0, None, 0, 0
+    paused, quit_armed = False, 0.0
+    t_show, fps_t, t_start = 0.0, collections.deque(maxlen=200), time.time()
+    win = "marble inspection"
+    if show:
+        cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(win, 920, 720)
+
+    def finish():
+        nonlocal event
+        frames = [f for f, _ in event]
+        infos = [i for _, i in event]
+        if replay:
+            gt, src = cam.truth_for(ev_start)
+        else:
+            gt, src = truth, ""
+        insp.submit(frames, infos, segments, gt, src, time.time())
+        event = None
+
+    try:
+        while True:
+            raw, info = cam.grab()
+            if args.seconds and time.time() - t_start > args.seconds:
+                break
+            if raw is None:
+                if replay and cam.done:
+                    break
+                if event is not None and gap_until and time.time() > gap_until:
+                    finish()
+                continue
+            now = info["t"]
+            fps_t.append(time.time())
+            area, bbox, small = det.measure(raw)
+            info.update(area=area, bbox=bbox)
+            triggered = area >= det.min_area and not paused
+            # ---- passage state machine (the same logic as capture.py)
+            if event is None:
+                if triggered:
+                    event, quiet, gap_until, segments, ev_start = list(pre) + [(raw, info)], 0, None, 1, info["frame_id"]
+                else:
+                    pre.append((raw, info))
+                    det.adapt(small)
+            elif gap_until is None:               # inside a passage
+                event.append((raw, info))
+                quiet = 0 if triggered else quiet + 1
+                if len(event) >= args.max_frames:
+                    print("  passage longer than max frames: something stuck in view? (press b when empty)")
+                    finish()
+                elif quiet >= args.post:
+                    gap_until = now + args.merge
+                    pre.clear()
+            else:                                  # passage over: wait in case it comes back (bounce)
+                if triggered:
+                    event += list(pre) + [(raw, info)]
+                    quiet, gap_until, segments = 0, None, segments + 1
+                else:
+                    pre.append((raw, info))
+                    if now > gap_until:
+                        finish()
+                        pre.clear()
+
+            # ---- display (~20 Hz) and keys
+            if not show or time.time() - t_show < 0.05:
+                continue
+            t_show = time.time()
+            fps = (len(fps_t) - 1) / (fps_t[-1] - fps_t[0]) if len(fps_t) > 1 else 0
+            c = insp.counts
+            status = [f"{model.version}   {'REPLAY' if replay else 'LIVE'}   {fps:.0f} fps   lost {cam.skipped}"
+                      f"   {'PAUSED (p)' if paused else ''}",
+                      f"trials {insp.n}   accept {c['accept']}   size {c['reject_size']}   "
+                      f"foreign {c['reject_foreign']}   queue {insp.q.qsize()}"]
+            cv2.imshow(win, render(raw, det, insp, status, truth))
+            key = cv2.waitKey(1) & 0xFF
+            if key == 255:
+                continue
+            ch = chr(key)
+            if ch == "q" or key == 27:
+                if time.time() - quit_armed < 2:
+                    break
+                quit_armed = time.time()
+                print("  press q again within 2 s to quit")
+            elif ch in "12345678" and int(ch) <= len(model.labels):
+                truth = model.labels[int(ch) - 1]
+            elif ch in TRUTH_KEYS:
+                truth = TRUTH_KEYS[ch]
+            elif ch == "b" and event is None:
+                bgs = [r for r, _ in pre] or [raw]
+                det.set_background(bgs)
+                insp.fallback_bg = np.median(np.stack(bgs), axis=0).astype(np.uint8)
+                print("  new background")
+            elif ch == "p":
+                paused = not paused
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if event is not None:
+            finish()
+        print("finishing the analysis and the log ...")
+        insp.close()
+        cam.close()
+        cv2.destroyAllWindows()
+        print(f"{insp.n} trials, decisions {dict(insp.counts)}, lost frames {cam.skipped}")
+        print(f"log: {os.path.relpath(os.path.join(run_dir, 'inspection_log.csv'), HERE)}")
+        if replay:
+            print(f"replayed drops: {len(cam.drops)}  ->  trials: {insp.n}"
+                  f"  ({'OK: one result per drop' if insp.n == len(cam.drops) else 'MISMATCH'})")
+
+
+if __name__ == "__main__":
+    main()
+
+=================== make_dataset.py ===================
+"""Build the training / evaluation dataset from the captured sessions.
+
+Reads data/main and data/test (raw drops) and writes:
+
+  dataset/drops.csv    one row per drop (key uid = session/drop_id): session, label, type_id, drop_id, path,
+                       marble_no + d_ref_mm (main only), split, fold, QC flags
+  dataset/frames.csv   one row per frame: object bbox / centre / width in full-AOI pixels,
+                       whether the marble is complete and inside the middle band
+  data/dataset/crops/<session>/<label>/<drop_id>_fNNN.png
+                       colour crops (CROP x CROP, marble centred) of every complete
+                       middle-band frame: ready for a classifier (ImageFolder layout)
+
+Splits (by MARBLE, never by drop, so the same marble is never in train and val):
+  main: fold = marble_no (1..3) -> leave-one-marble-out cross-validation;
+        default split: marbles 1, 2 = train, marble 3 = val
+  test: split = test (other random marbles, one drop each: independent test set)
+
+    python make_dataset.py            # (re)builds everything, ~10 min
+    python make_dataset.py --no-crops # only the CSVs
+"""
+import argparse
+import csv
+import glob
+import os
+
+import cv2
+import numpy as np
+
+from check_session import MID_BAND, blobs, flags
+from marble_io import load_drop
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CROP = 288          # marble is ~205-250 px wide; leaves a margin of background around it
+SESSIONS = ["main", "test"]
+
+
+def read_reference(path):
+    """caliper sheet -> {(label, marble_no): mean diameter in mm}"""
+    ref = {}
+    with open(path) as fh:
+        for r in csv.DictReader(fh):
+            v = [float(r[k]) for k in ("d1_mm", "d2_mm", "d3_mm") if r.get(k, "").strip()]
+            if v:
+                ref[(r["item_label"], int(r["marble_no"]))] = round(float(np.mean(v)), 3)
+    return ref
+
+
+def read_marble_map(path):
+    """marbles_main.csv -> {drop_id: marble_no}"""
+    with open(path) as fh:
+        rows = csv.DictReader(line for line in fh if not line.startswith("#"))
+        return {r["drop_id"]: int(r["marble_no"]) for r in rows}
+
+
+def read_qc(session_dir):
+    p = os.path.join(session_dir, "review", "check.csv")
+    if not os.path.exists(p):
+        return {}
+    with open(p) as fh:
+        return {r["drop"]: r for r in csv.DictReader(fh)}
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--data", default=os.path.join(HERE, "data"))
+    ap.add_argument("--out", default=os.path.join(HERE, "dataset"))
+    ap.add_argument("--no-crops", action="store_true")
+    args = ap.parse_args()
+
+    ref = read_reference(os.path.join(HERE, "reference_measurements.csv"))
+    marble_of = read_marble_map(os.path.join(HERE, "marbles_main.csv"))
+    crop_root = os.path.join(args.data, "dataset", "crops")
+    os.makedirs(args.out, exist_ok=True)
+
+    drop_rows, frame_rows = [], []
+    for sess in SESSIONS:
+        sdir = os.path.join(args.data, sess)
+        qc = read_qc(sdir)
+        for dd in sorted(glob.glob(os.path.join(sdir, "drops", "*", "*"))):
+            if not os.path.exists(os.path.join(dd, "meta.json")):
+                continue
+            meta, frames = load_drop(dd)
+            label, drop_id = meta["label"], meta["drop_id"]
+            h = frames[0].shape[0]
+            empty = [f for f, fm in zip(frames, meta["frames"]) if fm["area"] == 0]
+            bg = np.median(np.stack(empty[:8]), 0).astype(np.float32)
+
+            n_mid = 0
+            for f, fm in zip(frames, meta["frames"]):
+                bl = blobs(f, bg)
+                row = dict(uid=f"{sess}/{drop_id}", session=sess, drop_id=drop_id, file=fm["file"], frame_id=fm["frame_id"],
+                           cam_ts_ns=fm["cam_ts"], n_objects=len(bl),
+                           x=None, y=None, w=None, h=None, cx=None, cy=None,
+                           complete=0, mid_band=0, crop=None)
+                if bl:
+                    st, c, _ = max(bl, key=lambda b: b[0][4])     # largest object
+                    x, y, w, hh = (int(v) for v in st[:4])
+                    complete = int(y > 2 and y + hh < h - 2)
+                    mid = int(complete and MID_BAND[0] <= c[1] <= MID_BAND[1] and 150 < w < 300)
+                    row.update(x=x, y=y, w=w, h=hh, cx=round(float(c[0]), 1), cy=round(float(c[1]), 1),
+                               complete=complete, mid_band=mid)
+                    if mid:
+                        n_mid += 1
+                        rel = os.path.join(sess, label, f"{drop_id}_{fm['file']}")
+                        row["crop"] = rel
+                        if not args.no_crops:
+                            pad = CROP // 2
+                            big = cv2.copyMakeBorder(f, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+                            cx, cy = int(round(c[0])), int(round(c[1]))
+                            crop = big[cy:cy + CROP, cx:cx + CROP]
+                            os.makedirs(os.path.dirname(os.path.join(crop_root, rel)), exist_ok=True)
+                            cv2.imwrite(os.path.join(crop_root, rel), crop)
+                frame_rows.append(row)
+
+            marble = marble_of.get(drop_id) if sess == "main" else None
+            q = qc.get(drop_id, {})
+            drop_rows.append(dict(
+                uid=f"{sess}/{drop_id}", session=sess, label=label, type_id=int(label[1]), drop_id=drop_id,
+                path=os.path.relpath(dd, HERE), time=meta["time"], n_frames=meta["n_frames"],
+                segments=meta["segments"], n_mid_frames=n_mid,
+                marble_no=marble or "", d_ref_mm=ref.get((label, marble), "") if marble else "",
+                fold=marble or "", split=("train" if marble in (1, 2) else "val") if sess == "main" else "test",
+                qc_width_px=q.get("width", ""), qc_flags=q.get("flags", "")))
+            print(f"{drop_id:24s} {sess:5s} mid frames {n_mid}", flush=True)
+
+    for name, rows in (("drops.csv", drop_rows), ("frames.csv", frame_rows)):
+        with open(os.path.join(args.out, name), "w", newline="") as fh:
+            wr = csv.DictWriter(fh, rows[0].keys())
+            wr.writeheader()
+            wr.writerows(rows)
+
+    # summary
+    print()
+    for sp in ("train", "val", "test"):
+        ds = [r for r in drop_rows if r["split"] == sp]
+        ids = {r["uid"] for r in ds}
+        nc = sum(1 for r in frame_rows if r["uid"] in ids and r["crop"])
+        print(f"{sp:5s}: {len(ds):4d} drops, {nc:5d} middle-band crops")
+    print(f"written: {args.out}/drops.csv, frames.csv" + ("" if args.no_crops else f", crops in {crop_root}"))
+
+
+if __name__ == "__main__":
+    main()
+
+=================== make_synthetic.py ===================
+"""Synthetic oversize marbles and foreign balls, to rehearse Stage 2 offline.
+
+No oversize marbles or foreign objects were available on the lab day, so this script
+makes SIMULATED ones from real test-session drops (they are only a rehearsal, not
+evidence; the real Stage 2 test is the live demonstration):
+
+  oversize : every frame of a real drop with the marble enlarged by a factor (1.25 and
+             1.35) around its centre, pasted onto the drop's own empty background
+             -> the same type, but out of tolerance (> 1.10 d_ref).
+  foreign  : a solid marble (t2 blue / t5 teal) recoloured to a colour no known type has
+             (hue rotated in HSV, optionally made pale or dark) -> a plain plastic-like ball.
+
+The drops are written like captured ones (raw BayerRG8 PNG + meta.json with label =
+ground truth "oversize" / "foreign") under data/synthetic/drops/, so inspect_marbles.py
+can replay them:   python inspect_marbles.py --replay data/test data/synthetic --shuffle
+
+    python make_synthetic.py
+"""
+import glob
+import json
+import os
+import random
+
+import cv2
+import numpy as np
+
+import marble_vision as mv
+from marble_io import load_drop, write_json
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+OUT = os.path.join(HERE, "data", "synthetic", "drops")
+
+
+def mosaic(bgr):
+    """BGR image -> raw BayerRG8 mosaic (the inverse of the demosaicing)."""
+    b = np.empty(bgr.shape[:2], np.uint8)
+    b[0::2, 0::2] = bgr[0::2, 0::2, 2]
+    b[0::2, 1::2] = bgr[0::2, 1::2, 1]
+    b[1::2, 0::2] = bgr[1::2, 0::2, 1]
+    b[1::2, 1::2] = bgr[1::2, 1::2, 0]
+    return b
+
+
+def object_mask(img, bg):
+    m, _ = mv.segment(img, bg)
+    if m is None:
+        return None
+    return cv2.GaussianBlur(m.astype(np.float32), (0, 0), 2)  # soft edge for pasting
+
+
+def enlarge(img, bg, factor):
+    """Marble scaled by `factor` about its centre, pasted on the empty background."""
+    m = object_mask(img, bg.astype(np.float32))
+    if m is None:
+        return img
+    ys, xs = np.nonzero(m > 0.5)
+    cx, cy = xs.mean(), ys.mean()
+    M = np.float32([[factor, 0, cx * (1 - factor)], [0, factor, cy * (1 - factor)]])
+    big = cv2.warpAffine(img, M, (img.shape[1], img.shape[0]), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    bm = cv2.warpAffine(m, M, (img.shape[1], img.shape[0]))[..., None]
+    return (big * bm + bg * (1 - bm)).astype(np.uint8)
+
+
+def recolour(img, bg, hue_shift, sat=1.0, val=1.0):
+    m = object_mask(img, bg.astype(np.float32))
+    if m is None:
+        return img
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
+    hsv[..., 0] = (hsv[..., 0] + hue_shift) % 180
+    hsv[..., 1] = np.clip(hsv[..., 1] * sat, 0, 255)
+    hsv[..., 2] = np.clip(hsv[..., 2] * val, 0, 255)
+    new = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
+    m = m[..., None]
+    return (new * m + img * (1 - m)).astype(np.uint8)
+
+
+def write_drop(label, idx, frames_bgr, meta, how):
+    did = f"{label}_{idx:04d}"
+    ddir = os.path.join(OUT, label, did)
+    os.makedirs(ddir, exist_ok=True)
+    for f, fm in zip(frames_bgr, meta["frames"]):
+        cv2.imwrite(os.path.join(ddir, fm["file"]), mosaic(f), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+    m = dict(meta, label=label, drop_id=did, session="synthetic", synthetic=how)
+    write_json(os.path.join(ddir, "meta.json"), m)
+
+
+def main():
+    rnd = random.Random(1)
+    test = sorted(glob.glob(os.path.join(HERE, "data", "test", "drops", "*", "*")))
+    by_type = {}
+    for d in test:
+        by_type.setdefault(os.path.basename(os.path.dirname(d)), []).append(d)
+    n = 0
+    # oversize: 2 drops per type, enlarged 1.25 x and 1.35 x (out of tolerance even for a marble
+    # that is itself 7 % under d_ref; x1.15 was tried and is NOT reliably oversize)
+    for lb, ds in sorted(by_type.items()):
+        for k, (d, fac) in enumerate(zip(rnd.sample(ds, 2), (1.25, 1.35))):
+            meta, frames = load_drop(d)
+            bg = np.median(np.stack([f for f, fm in zip(frames, meta["frames"]) if fm["area"] == 0][:5]), 0)
+            out = [enlarge(f, bg, fac) if fm["bbox"] else f for f, fm in zip(frames, meta["frames"])]
+            write_drop("oversize", n, out, meta, f"{os.path.relpath(d, HERE)} enlarged x{fac} (true type {lb})")
+            n += 1
+    # foreign: solid marbles recoloured to colours no known type has
+    recipes = [(25, 1.0, 1.1, "yellow"), (50, 1.0, 1.0, "green"), (80, 1.0, 1.0, "red/pink"),
+               (115, 1.0, 1.0, "violet"), (0, 0.15, 1.3, "pale grey"), (0, 1.0, 0.35, "dark/black"),
+               (40, 0.6, 1.2, "pale green")]
+    src = by_type["t2_blue_solid"] + by_type["t5_teal_solid"]
+    n = 0
+    for hue, s, v, name in recipes:
+        for d in rnd.sample(src, 3):
+            meta, frames = load_drop(d)
+            bg = np.median(np.stack([f for f, fm in zip(frames, meta["frames"]) if fm["area"] == 0][:5]), 0)
+            out = [recolour(f, bg, hue, s, v) if fm["bbox"] else f for f, fm in zip(frames, meta["frames"])]
+            write_drop("foreign", n, out, meta, f"{os.path.relpath(d, HERE)} recoloured: {name}")
+            n += 1
+    print(f"written to {os.path.relpath(OUT, HERE)}: 16 oversize, {n} foreign")
+
+
+if __name__ == "__main__":
+    main()
+
+=================== marble_io.py ===================
+"""Shared helpers for reading and writing the marble image data.
+
+Frames are stored exactly as the camera delivered them ("raw"): for a colour
+Basler camera that is a single-channel Bayer mosaic (e.g. BayerRG8). Keeping
+the raw mosaic is lossless and 3x smaller than BGR; it is demosaiced to BGR
+only when an image is looked at or processed.
+
+Folder layout of one capture session (see capture.py):
+
+    data/<session>/
+        session.json            camera model, pixel format, ROI, thresholds ...
+        camera.pfs              full pylon feature dump (reload it to reproduce the setup)
+        background/bg_XXX.png   empty-scene frames (median of a short burst)
+        stills/<label>_XXX.png  single frames (setup, empty scene ...)
+        drops/<label>/<label>_XXXX/
+            f000.png ...        raw frames of one marble passage
+            meta.json           per-frame timestamps, foreground area, bounding box, settings
+            preview.jpg         contact sheet of the frames (for a quick look)
+        continuous/rec_XXX/     raw continuous recordings (for tuning the trigger offline)
+"""
+
+import json
+import os
+
+import cv2
+import numpy as np
+
+# Basler/GenICam Bayer names give the colour order of the top-left 2x2 block.
+# OpenCV >= 4.x has unambiguous 4-letter aliases (COLOR_BayerRGGB2BGR etc.);
+# the old 2-letter OpenCV names are shifted by one pixel and easy to get wrong.
+BAYER_CODES = {
+    "BayerRG": cv2.COLOR_BayerRGGB2BGR,
+    "BayerBG": cv2.COLOR_BayerBGGR2BGR,
+    "BayerGR": cv2.COLOR_BayerGRBG2BGR,
+    "BayerGB": cv2.COLOR_BayerGBRG2BGR,
+}
+
+
+def to_bgr(raw, pixfmt):
+    """Convert one raw camera frame to an 8-bit BGR image."""
+    if raw.ndim == 3:
+        return cv2.cvtColor(raw, cv2.COLOR_RGB2BGR) if pixfmt.startswith("RGB") else raw
+    for prefix, code in BAYER_CODES.items():
+        if pixfmt.startswith(prefix):
+            return cv2.cvtColor(raw, code)
+    return cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)  # Mono camera
+
+
+def to_gray(raw, pixfmt):
+    """Grayscale version of a raw frame (demosaic first so it is not checker-patterned)."""
+    if raw.ndim == 2 and not pixfmt.startswith("Bayer"):
+        return raw
+    return cv2.cvtColor(to_bgr(raw, pixfmt), cv2.COLOR_BGR2GRAY)
+
+
+def read_json(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp, path)  # atomic: a crash never leaves a half-written file
+
+
+def load_drop(drop_dir, color=True):
+    """Return (meta, list of frames) for one saved drop folder."""
+    meta = read_json(os.path.join(drop_dir, "meta.json"))
+    pixfmt = meta.get("demosaic_as") or meta["pixel_format"]
+    frames = []
+    for fr in meta["frames"]:
+        raw = cv2.imread(os.path.join(drop_dir, fr["file"]), cv2.IMREAD_UNCHANGED)
+        frames.append(to_bgr(raw, pixfmt) if color else to_gray(raw, pixfmt))
+    return meta, frames
+
+
+def iter_drops(session_dir):
+    """Yield (label, drop_dir) for every drop in a session, sorted."""
+    root = os.path.join(session_dir, "drops")
+    if not os.path.isdir(root):
+        return
+    for label in sorted(os.listdir(root)):
+        ldir = os.path.join(root, label)
+        for d in sorted(os.listdir(ldir)):
+            if os.path.isfile(os.path.join(ldir, d, "meta.json")):
+                yield label, os.path.join(ldir, d)
+
+
+def draw_text(img, lines, org=(10, 24), scale=0.55, color=(0, 255, 0)):
+    """Readable text on any background: darkened box behind each line, text drawn once.
+    (A thick black "outline" pass does not line up in OpenCV 5: thick glyphs are wider.)"""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    x, y = org
+    step = int(28 * scale / 0.55)
+    for ln in lines:
+        (w, h), base = cv2.getTextSize(ln, font, scale, 1)
+        x0, y0 = max(0, x - 3), max(0, y - h - 4)
+        x1, y1 = min(img.shape[1], x + w + 3), min(img.shape[0], y + base + 2)
+        if x1 > x0 and y1 > y0:
+            img[y0:y1, x0:x1] = (img[y0:y1, x0:x1] * 0.3).astype(img.dtype)
+        cv2.putText(img, ln, (x, y), font, scale, color, 1, cv2.LINE_AA)
+        y += step
+
+
+def montage(images, cols=6, width=240, labels=None):
+    """Tile images into one contact sheet (each resized to `width` px wide)."""
+    if not images:
+        return np.zeros((50, width, 3), np.uint8)
+    tiles = []
+    for i, im in enumerate(images):
+        if im.ndim == 2:
+            im = cv2.cvtColor(im, cv2.COLOR_GRAY2BGR)
+        h = max(1, int(im.shape[0] * width / im.shape[1]))
+        t = cv2.resize(im, (width, h), interpolation=cv2.INTER_AREA)
+        if labels:
+            draw_text(t, [str(labels[i])], org=(4, 16), scale=0.45, color=(0, 255, 255))
+        tiles.append(t)
+    th = max(t.shape[0] for t in tiles)
+    tiles = [cv2.copyMakeBorder(t, 0, th - t.shape[0], 0, 0, cv2.BORDER_CONSTANT) for t in tiles]
+    while len(tiles) % cols:
+        tiles.append(np.zeros_like(tiles[0]))
+    rows = [np.hstack(tiles[r:r + cols]) for r in range(0, len(tiles), cols)]
+    return np.vstack(rows)
+
+=================== marble_vision.py ===================
+"""Image analysis of one marble passage ("drop"): segmentation, diameter and colour features.
+
+This module is shared by train.py (building the model from the saved data) and
+inspect_marbles.py (live camera / offline replay), so the measurement used for the
+calibration is exactly the measurement used during the inspection.
+
+Pipeline for one drop (a list of raw Bayer frames of one passage):
+
+  1. Region: union of the detector boxes of all frames + a margin, so only a small
+     part of the 800x1440 image is processed (fast). The region starts on even
+     pixel coordinates so the Bayer pattern (RGGB) is not shifted.
+  2. Background: per-pixel median of the frames in which the detector saw nothing
+     (the ~5 frames recorded before the trigger). Same lighting, same moment.
+  3. Segmentation of every frame (lab 3/4 methods): colour difference to the
+     background (largest difference over B, G, R), Gaussian blur, threshold
+     (noise level + 25), opening (remove specks), closing (fill gaps), then the
+     convex hull of all blobs. The hull fills the clear parts of glass marbles and
+     re-joins a white marble that was split into two blobs.
+  4. Frame selection: only frames in which the object is complete (not cut by the
+     image edge) and whose centre lies in the middle band of the image. The bottom
+     of the back-lit disc is darker, which shrinks the measured width there.
+  5. Diameter in pixels: the motion blur (about 32 px) is vertical, so the
+     horizontal width is used: the width of every mask row within +-30 rows of the
+     centre, median of those rows, then median over the selected frames.
+  6. Colour and texture features of the marble pixels (mask eroded so the edge and
+     background are not included): in the CIE Lab colour space the mean, spread and
+     percentiles of L, a, b, a 2-D a/b colour histogram and the fraction of dark and
+     bright pixels; the colour divided by the background behind it (evens out the
+     lighting); and the amount of fine detail (speckled vs solid marbles).
+"""
+
+import cv2
+import numpy as np
+
+from marble_io import BAYER_CODES
+
+MID_BAND = (205, 1005)   # allowed marble-centre y range in the 800x1440 image (pixels)
+MARGIN = 60              # pixels added around the detector boxes
+DIFF_OFFSET = 25         # threshold = background noise level + this (grey levels)
+K_OPEN = np.ones((7, 7), np.uint8)
+K_CLOSE = np.ones((21, 21), np.uint8)
+MIN_BLOB = 1500          # pixels: smaller blobs are noise
+ROW_BAND = 30            # rows above/below the centre used for the width
+ERODE_FEAT = 15          # pixels removed from the mask edge before colour features
+AB_BINS = 6              # a/b histogram bins per axis (6 x 6 = 36 features)
+
+
+def demosaic(raw, pixfmt="BayerRG8"):
+    for prefix, code in BAYER_CODES.items():
+        if pixfmt.startswith(prefix):
+            return cv2.cvtColor(raw, code)
+    return raw if raw.ndim == 3 else cv2.cvtColor(raw, cv2.COLOR_GRAY2BGR)
+
+
+def drop_region(bboxes, shape, margin=MARGIN):
+    """Union of the detector boxes + margin, as (x0, y0, x1, y1) with even x0, y0."""
+    boxes = [b for b in bboxes if b]
+    if not boxes:
+        return None
+    x0 = max(0, min(b[0] for b in boxes) - margin) // 2 * 2
+    y0 = max(0, min(b[1] for b in boxes) - margin) // 2 * 2
+    x1 = min(shape[1], max(b[0] + b[2] for b in boxes) + margin)
+    y1 = min(shape[0], max(b[1] + b[3] for b in boxes) + margin)
+    return x0, y0, x1, y1
+
+
+def segment(img, bg):
+    """Object mask (convex hull of all blobs) of one colour image vs its background, or None."""
+    d = np.abs(img.astype(np.float32) - bg).max(axis=2)
+    d = cv2.GaussianBlur(d, (0, 0), 4)
+    ring = np.concatenate([d[:8].ravel(), d[-8:].ravel(), d[:, :8].ravel(), d[:, -8:].ravel()])
+    m = (d > np.median(ring) + DIFF_OFFSET).astype(np.uint8)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, K_OPEN)
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, K_CLOSE)
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m)
+    keep = [i for i in range(1, n) if st[i, cv2.CC_STAT_AREA] >= MIN_BLOB]
+    if not keep:
+        return None, 0
+    pts = np.column_stack(np.nonzero(np.isin(lab, keep)))[:, ::-1]  # (x, y) points
+    hull = cv2.convexHull(pts.astype(np.int32))
+    mask = np.zeros(m.shape, np.uint8)
+    cv2.fillConvexPoly(mask, hull, 1)
+    return mask, len(keep)
+
+
+def row_width(mask, cy):
+    """Median horizontal width (px) of the mask rows within +-ROW_BAND rows of the centre."""
+    rows = mask[max(0, int(cy) - ROW_BAND):int(cy) + ROW_BAND + 1]
+    w = rows.sum(axis=1)       # the hull is convex: row sum = row width
+    w = w[w > 0]
+    return float(np.median(w)) if len(w) else float("nan")
+
+
+def colour_features(img, mask, bg):
+    """Feature vector describing the marble's colour and texture (length 64, see FEATURE_NAMES)."""
+    inner = cv2.erode(mask, np.ones((2 * ERODE_FEAT + 1,) * 2, np.uint8))
+    if inner.sum() < 500:
+        inner = mask
+    sel = inner > 0
+    lab_img = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    lab = lab_img[sel].astype(np.float32)                   # N x 3 (L, a, b)
+    f = [lab.mean(0), lab.std(0), np.percentile(lab, [10, 50, 90], axis=0).ravel()]
+    h, _, _ = np.histogram2d(lab[:, 1], lab[:, 2], bins=AB_BINS, range=[[100, 180], [80, 200]])
+    f.append(h.ravel() / len(lab))
+    f.append([np.mean(lab[:, 0] < 90), np.mean(lab[:, 0] > 215)])   # dark lines / white parts
+    # colour relative to the background behind the same pixels (removes the uneven lighting)
+    ratio = (img[sel].astype(np.float32) + 1) / (bg[sel] + 1)    # B, G, R transmission/reflectance
+    f += [ratio.mean(0), ratio.std(0)]
+    # texture: fine detail = image minus a blurred copy; speckled marbles have much more of it.
+    # Only horizontal changes are used for the gradient, because the motion blur is vertical.
+    L = lab_img[..., 0].astype(np.float32)
+    detail = L - cv2.GaussianBlur(L, (0, 0), 4)
+    gx = np.abs(cv2.Sobel(cv2.GaussianBlur(L, (0, 0), 1), cv2.CV_32F, 1, 0, ksize=3))
+    ab = lab_img[..., 1:].astype(np.float32)
+    detail_ab = np.abs(ab - cv2.GaussianBlur(ab, (0, 0), 4)).sum(2)
+    f.append([detail[sel].std(), gx[sel].mean(), detail_ab[sel].mean(),
+              np.mean(np.abs(detail[sel]) > 8), np.mean(gx[sel] > 20)])
+    return np.concatenate([np.ravel(x) for x in f]).astype(np.float32)
+
+
+FEATURE_NAMES = (["L_mean", "a_mean", "b_mean", "L_std", "a_std", "b_std"]
+                 + [f"{c}_p{p}" for p in (10, 50, 90) for c in "Lab"]
+                 + [f"ab_hist_{i}_{j}" for i in range(AB_BINS) for j in range(AB_BINS)]
+                 + ["dark_frac", "bright_frac"]
+                 + ["ratio_B", "ratio_G", "ratio_R", "ratio_B_std", "ratio_G_std", "ratio_R_std"]
+                 + ["detail_L_std", "grad_x_mean", "detail_ab_mean", "detail_L_frac", "grad_x_frac"])
+
+
+def analyse_drop(raws, bboxes, empty, pixfmt="BayerRG8", fallback_bg=None):
+    """Analyse one passage.
+
+    raws    : list of raw frames (Bayer, full AOI)
+    bboxes  : detector box per frame [x, y, w, h] in full-resolution pixels, or None
+    empty   : per frame True if the detector saw nothing (used for the background)
+    fallback_bg : raw empty-scene frame used if the drop has fewer than 2 empty frames
+
+    Returns a dict with the per-frame measurements, the selected frames, the drop
+    width in pixels and the feature vectors of the selected frames.
+    """
+    H, W = raws[0].shape[:2]
+    reg = drop_region(bboxes, (H, W))
+    out = dict(frames=[], used=[], width_px=float("nan"), height_px=float("nan"),
+               feats=[], n_objects=0, region=reg, note="")
+    if reg is None:
+        out["note"] = "nothing detected"
+        return out
+    x0, y0, x1, y1 = reg
+    empties = [r[y0:y1, x0:x1] for r, e in zip(raws, empty) if e]
+    if len(empties) >= 2:
+        bg_raw = np.median(np.stack(empties[:8]), axis=0).astype(np.uint8)
+    elif fallback_bg is not None:
+        bg_raw = fallback_bg[y0:y1, x0:x1]
+    else:
+        bg_raw = empties[0] if empties else raws[0][y0:y1, x0:x1]
+    bg = demosaic(bg_raw, pixfmt).astype(np.float32)
+
+    for i, (raw, bb) in enumerate(zip(raws, bboxes)):
+        if not bb:
+            continue
+        img = demosaic(raw[y0:y1, x0:x1], pixfmt)
+        mask, nblob = segment(img, bg)
+        if mask is None:
+            continue
+        ys, xs = np.nonzero(mask)
+        cy, cx = ys.mean(), xs.mean()
+        top, bot = y0 + ys.min(), y0 + ys.max()
+        left, right = x0 + xs.min(), x0 + xs.max()
+        complete = top > 2 and bot < H - 3 and left > 2 and right < W - 3 \
+            and ys.min() > 0 and ys.max() < mask.shape[0] - 1 and xs.min() > 0 and xs.max() < mask.shape[1] - 1
+        fr = dict(i=i, cx=float(x0 + cx), cy=float(y0 + cy), w=float(row_width(mask, cy)),
+                  h=float(bot - top + 1), area=int(mask.sum()), blobs=nblob, complete=bool(complete),
+                  mid=bool(MID_BAND[0] <= y0 + cy <= MID_BAND[1]))
+        fr["_img"], fr["_mask"] = img, mask
+        out["frames"].append(fr)
+
+    full = [f for f in out["frames"] if f["complete"]]
+    used = [f for f in full if f["mid"]]
+    if not used and full:   # no frame in the middle band: take the one nearest to it
+        mid_y = sum(MID_BAND) / 2
+        used = [min(full, key=lambda f: abs(f["cy"] - mid_y))]
+        out["note"] = "no middle-band frame, used the nearest complete frame"
+    if not full:
+        out["note"] = "object never completely in view"
+    out["used"] = [f["i"] for f in used]
+    out["n_objects"] = max((f["blobs"] for f in out["frames"]), default=0)
+    if used:
+        out["width_px"] = float(np.median([f["w"] for f in used]))
+        out["height_px"] = float(np.median([f["h"] for f in used]))
+        out["feats"] = [colour_features(f["_img"], f["_mask"], bg) for f in used]
+        c = used[len(used) // 2]
+        out["crop"] = crop_view(c["_img"], c["_mask"])
+    for f in out["frames"]:
+        f.pop("_img"), f.pop("_mask")
+    return out
+
+
+def crop_view(img, mask, size=200):
+    """Small picture of the analysed marble with its mask outline (for logs and display)."""
+    ys, xs = np.nonzero(mask)
+    cy, cx, r = int(ys.mean()), int(xs.mean()), int(max(np.ptp(ys), np.ptp(xs)) * 0.6) + 5
+    big = cv2.copyMakeBorder(img, r, r, r, r, cv2.BORDER_REPLICATE)
+    c = big[cy:cy + 2 * r, cx:cx + 2 * r].copy()
+    cnts, _ = cv2.findContours(cv2.copyMakeBorder(mask, r, r, r, r, cv2.BORDER_CONSTANT)[cy:cy + 2 * r, cx:cx + 2 * r],
+                               cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(c, cnts, -1, (0, 255, 0), 1)
+    return cv2.resize(c, (size, size), interpolation=cv2.INTER_AREA)
+
+=================== review.py ===================
+"""Quick quality check of a capture session. Run it in the lab BEFORE you leave.
+
+    ~/uni/STB600/STB600/bin/python review.py data/<session>
+
+Writes into data/<session>/review/:
+    <label>.jpg     one crop per drop (the frame where the object is largest)
+    drops.csv       one row per drop: frames, segments, a first diameter estimate in px
+and prints a table per label. Things to look for:
+    - every drop shows exactly one sharp, whole marble (not cut by the image edge)
+    - "segments" > 1 means the object came back into view (bounce / roll-back)
+    - "width_px" per type should be tight (std a few px); a big spread = depth/blur issues
+    - colours look right (orange is orange, not blue -> Bayer pattern problem)
+
+The diameter here is only a first look (background difference + largest blob,
+horizontal width, because motion blur only stretches the marble vertically).
+The real measurement comes later in the project.
+"""
+
+import csv
+import glob
+import os
+import sys
+
+import cv2
+import numpy as np
+
+from marble_io import iter_drops, montage, read_json, to_bgr
+
+
+def measure(frame, bg, thresh=30):
+    """Largest foreground blob in a BGR frame. Returns dict or None."""
+    diff = cv2.absdiff(frame, bg).max(axis=2)
+    mask = (diff > thresh).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        return None
+    c = max(cnts, key=cv2.contourArea)
+    x, y, w, h = cv2.boundingRect(c)
+    (cx, cy), r = cv2.minEnclosingCircle(c)
+    H, W = mask.shape
+    return dict(bbox=(x, y, w, h), width_px=w, height_px=h, circle_d_px=2 * r,
+                area_d_px=2 * np.sqrt(cv2.contourArea(c) / np.pi), cx=cx, cy=cy,
+                touches_edge=x <= 1 or y <= 1 or x + w >= W - 1 or y + h >= H - 1)
+
+
+def main(session):
+    sess = read_json(os.path.join(session, "session.json"))
+    bgs = sorted(glob.glob(os.path.join(session, "background", "bg_*.png")))
+    out = os.path.join(session, "review")
+    os.makedirs(out, exist_ok=True)
+    rows, sheets = [], {}
+    bg_cache = {}
+    for label, ddir in iter_drops(session):
+        meta = read_json(os.path.join(ddir, "meta.json"))
+        pix = meta.get("demosaic_as") or meta["pixel_format"]
+        if not bgs:
+            print("no background image in session"); return
+        bg = bg_cache.setdefault(pix, to_bgr(cv2.imread(bgs[-1], cv2.IMREAD_UNCHANGED), pix))
+        det = [i for i, f in enumerate(meta["frames"]) if f["bbox"]]
+        best = max(range(len(meta["frames"])), key=lambda i: meta["frames"][i]["area"])
+        raw = cv2.imread(os.path.join(ddir, meta["frames"][best]["file"]), cv2.IMREAD_UNCHANGED)
+        img = to_bgr(raw, pix)
+        m = measure(img, bg)
+        row = dict(label=label, drop=meta["drop_id"], time=meta["time"], n_frames=meta["n_frames"],
+                   detected_frames=len(det), segments=meta["segments"], best_frame=best,
+                   width_px="", height_px="", circle_d_px="", touches_edge="")
+        crop = img
+        if m:
+            row.update(width_px=m["width_px"], height_px=m["height_px"],
+                       circle_d_px=round(m["circle_d_px"], 1), touches_edge=m["touches_edge"])
+            x, y, w, h = m["bbox"]
+            s = int(max(w, h) * 0.8)
+            cx, cy = x + w // 2, y + h // 2
+            pad = cv2.copyMakeBorder(img, s, s, s, s, cv2.BORDER_CONSTANT)  # keep crops square at the edges
+            crop = pad[cy:cy + 2 * s, cx:cx + 2 * s]
+        rows.append(row)
+        flag = ("!" if meta["segments"] > 1 or (m and m["touches_edge"]) or not m else "")
+        sheets.setdefault(label, []).append((crop, f"{meta['drop_id'][-4:]} {row['width_px']}{flag}"))
+
+    with open(os.path.join(out, "drops.csv"), "w", newline="") as f:
+        if rows:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+    for label, items in sheets.items():
+        sq = [cv2.resize(c, (128, 128)) if c.size else np.zeros((128, 128, 3), np.uint8) for c, _ in items]
+        cv2.imwrite(os.path.join(out, f"{label}.jpg"), montage(sq, cols=10, width=128, labels=[t for _, t in items]))
+
+    print(f"session {os.path.basename(session)}  camera {sess.get('camera_model')}  "
+          f"exposure {sess.get('camera', {}).get('ExposureTime')} us")
+    print(f"{'label':22s} {'drops':>5s} {'frames/drop':>11s} {'multi-seg':>9s} {'edge':>4s} "
+          f"{'no-blob':>7s} {'width_px mean±std':>18s}")
+    for label in sheets:
+        r = [x for x in rows if x["label"] == label]
+        wpx = np.array([x["width_px"] for x in r if x["width_px"] != ""], float)
+        print(f"{label:22s} {len(r):5d} {np.mean([x['detected_frames'] for x in r]):11.1f} "
+              f"{sum(x['segments'] > 1 for x in r):9d} {sum(x['touches_edge'] is True for x in r):4d} "
+              f"{sum(x['width_px'] == '' for x in r):7d} "
+              f"{(f'{wpx.mean():.1f} ± {wpx.std():.1f}' if len(wpx) else '-'):>18s}")
+    print(f"\ncontact sheets + drops.csv in {out}  ('!' = check this drop)")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    main(sys.argv[1].rstrip("/"))
+
+=================== train.py ===================
+"""Build (and evaluate) the frozen inspection model from the saved lab-day data.
+
+Steps
+  1. extract : run marble_vision.analyse_drop on every drop of dataset/drops.csv
+               -> dataset/features.npz (drop width/height in px + features of every used frame)
+  2. model   : - size calibration: one scale (px per mm) per marble type, from the
+                 caliper-measured marbles of session main: median of (drop width in px /
+                 caliper diameter of that marble). Per type, because the edge of a clear or
+                 white marble is fainter than that of an opaque one, so the same marble size
+                 gives a slightly smaller width in pixels.
+               - type classifier: standardised features -> multinomial logistic regression
+                 (a linear model: one weight per feature and type), applied to every used
+                 frame; the probabilities of the frames of one drop are averaged.
+               - foreign-object rule (no foreign objects were available to train on, so it is
+                 an "open-set" rule: reject what does not look like ANY known type). Three scores:
+                   z90  : 90th percentile over the features of |z|, where z = how many standard
+                          deviations the feature is from the mean of the predicted type
+                   knn  : mean distance to the 3 nearest training frames of the predicted type
+                   1-p  : 1 - probability of the predicted type (unsure between types)
+                 Each threshold = FOREIGN_MARGIN x the largest value seen on marbles that were
+                 NOT in the training data (grouped cross-validation), so known marbles pass.
+               - shape rule: height/width of the silhouette must be in the range seen on marbles.
+  3. report  : grouped 5-fold cross-validation over all drops (all frames of one physical marble
+               are always in the same fold, so every result is on unseen marbles), the
+               3-marble-only protocol (train marbles 1-2, test on marble 3 + test session),
+               and a leave-one-type-out test of the foreign rule.
+
+    python train.py                # extract (if needed) + evaluate + fit and save the final model
+    python train.py --extract      # force re-extraction of the features (after changing marble_vision.py)
+
+Output: model/marble_model_v1.joblib (used by inspect_marbles.py), model/marble_model_v1_mainonly.joblib
+(trained on session main only: for an honest replay of the test session), model/model_card.json
+(readable: calibration table, thresholds, settings), results/train_report.txt.
+"""
+import argparse
+import collections
+import csv
+import datetime
+import json
+import os
+from concurrent.futures import ProcessPoolExecutor
+
+import cv2
+import joblib
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.neighbors import NearestNeighbors
+from sklearn.preprocessing import StandardScaler
+
+import marble_vision as mv
+from marble_io import read_json
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FEAT_FILE = os.path.join(HERE, "dataset", "features.npz")
+MODEL_VERSION = "marble_model_v1"
+SETTINGS_VERSION = "camera_v1_final.pfs (764 us, 17 dB), ROI 192 124 408 1248, detector thresh 25"
+KNN_K = 3             # neighbours averaged for the knn score
+FOREIGN_MARGIN = 1.1  # foreign thresholds = this x the largest score of an unseen known marble
+SCORES = ("z90", "knn", "unsure")
+
+
+# ---------------------------------------------------------------- feature extraction
+def _extract_one(row):
+    meta = read_json(os.path.join(HERE, row["path"], "meta.json"))
+    raws = [cv2.imread(os.path.join(HERE, row["path"], f["file"]), cv2.IMREAD_UNCHANGED) for f in meta["frames"]]
+    res = mv.analyse_drop(raws, [f["bbox"] for f in meta["frames"]], [f["area"] == 0 for f in meta["frames"]],
+                          meta.get("demosaic_as", "BayerRG8"))
+    return dict(uid=row["uid"], width_px=res["width_px"], height_px=res["height_px"],
+                n_used=len(res["used"]), note=res["note"],
+                feats=np.array(res["feats"], np.float32).reshape(-1, len(mv.FEATURE_NAMES)))
+
+
+def extract(drops):
+    print(f"extracting features of {len(drops)} drops ...", flush=True)
+    with ProcessPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) - 2)) as ex:
+        res = list(ex.map(_extract_one, drops, chunksize=4))
+    feats, fuid = [], []
+    for r in res:
+        feats.append(r["feats"])
+        fuid += [r["uid"]] * len(r["feats"])
+    np.savez_compressed(FEAT_FILE, uid=np.array([r["uid"] for r in res]),
+                        width_px=np.array([r["width_px"] for r in res]),
+                        height_px=np.array([r["height_px"] for r in res]),
+                        n_used=np.array([r["n_used"] for r in res]),
+                        note=np.array([r["note"] for r in res]),
+                        feats=np.concatenate(feats), feat_uid=np.array(fuid))
+    for r in res:
+        if r["note"]:
+            print(f"    {r['uid']}: {r['note']}")
+
+
+def load_features():
+    z = np.load(FEAT_FILE, allow_pickle=False)
+    d = {str(u): dict(width_px=float(w), height_px=float(h), n_used=int(n), note=str(no))
+         for u, w, h, n, no in zip(z["uid"], z["width_px"], z["height_px"], z["n_used"], z["note"])}
+    fe = collections.defaultdict(list)
+    for u, f in zip(z["feat_uid"], z["feats"]):
+        fe[str(u)].append(f)
+    for u in d:
+        d[u]["feats"] = np.array(fe[u]).reshape(-1, len(mv.FEATURE_NAMES))
+    return d
+
+
+def caliper():
+    """d_ref per type = mean of all caliper readings of its approved marbles; also per marble."""
+    per_type, per_marble = collections.defaultdict(list), {}
+    with open(os.path.join(HERE, "reference_measurements.csv")) as fh:
+        for r in csv.DictReader(fh):
+            if r["approved_standard(yes/no)"].strip().lower() != "yes":
+                continue  # only approved standard marbles define d_ref (brief)
+            v = [float(r[k]) for k in ("d1_mm", "d2_mm", "d3_mm") if r[k]]
+            per_type[r["item_label"]] += v
+            per_marble[(r["item_label"], int(r["marble_no"]))] = float(np.mean(v))
+    return {k: float(np.mean(v)) for k, v in per_type.items()}, per_marble
+
+
+def marble_group(d):
+    """Identity of the physical marble: main = type + caliper marble number, test = one marble per drop."""
+    return d["label"] + "/m" + d["marble_no"] if d["session"] == "main" else d["uid"]
+
+
+# ---------------------------------------------------------------- the model
+class MarbleModel:
+    """Everything that is frozen for the inspection: calibration, classifier and thresholds."""
+
+    def fit(self, drops, F):
+        self.version = MODEL_VERSION
+        self.labels = sorted({d["label"] for d in drops})
+        self.dref, per_marble = caliper()
+        # size calibration (only drops of caliper-measured marbles, i.e. session main)
+        self.px_per_mm = {}
+        for lb in self.labels:
+            r = [F[d["uid"]]["width_px"] / per_marble[(lb, int(d["marble_no"]))]
+                 for d in drops if d["label"] == lb and d["session"] == "main"]
+            self.px_per_mm[lb] = float(np.median(r))
+        # classifier on single frames
+        X = np.concatenate([F[d["uid"]]["feats"] for d in drops])
+        y = np.concatenate([[self.labels.index(d["label"])] * len(F[d["uid"]]["feats"]) for d in drops])
+        self.scaler = StandardScaler().fit(X)
+        Xs = self.scaler.transform(X)
+        self.clf = LogisticRegression(C=1.0, max_iter=5000).fit(Xs, y)
+        # per-type statistics for the foreign-object scores
+        K = len(self.labels)
+        self.mu = np.array([Xs[y == k].mean(0) for k in range(K)])
+        self.sd = np.array([Xs[y == k].std(0) + 0.05 for k in range(K)])  # +0.05: no division by ~0
+        self.nn = [NearestNeighbors(n_neighbors=KNN_K).fit(Xs[y == k]) for k in range(K)]
+        hw = [F[d["uid"]]["height_px"] / F[d["uid"]]["width_px"] for d in drops]
+        self.hw_range = (float(np.min(hw)) - 0.10, float(np.max(hw)) + 0.15)
+        self.thresholds = None  # set by set_thresholds()
+        return self
+
+    def scores(self, feats):
+        """Type probabilities and the three foreign-object scores of one drop (its used frames)."""
+        Xs = self.scaler.transform(np.asarray(feats, np.float32))
+        p = self.clf.predict_proba(Xs).mean(0)  # average over the frames of the drop
+        k = int(np.argmax(p))
+        z = np.abs((Xs - self.mu[k]) / self.sd[k])
+        return k, p, dict(z90=float(np.median(np.percentile(z, 90, axis=1))),
+                          knn=float(np.median(self.nn[k].kneighbors(Xs)[0].mean(1))),
+                          unsure=float(1 - p[k]))
+
+    def predict(self, feats, width_px, height_px):
+        """The inspection result of one drop (fields used by the inspection log)."""
+        out = dict(pred_type="unknown", best_match="none", p_type=float("nan"), diameter_mm=float("nan"),
+                   size_result="not measured", foreign_result="", decision="reject_foreign",
+                   z90=float("nan"), knn=float("nan"), unsure=float("nan"), hw=float("nan"))
+        if len(feats) == 0 or not width_px == width_px:
+            out["foreign_result"] = "foreign: no complete object could be measured"
+            return out
+        k, p, sc = self.scores(feats)
+        lb = self.labels[k]
+        d_mm = width_px / self.px_per_mm[lb]
+        hw = height_px / width_px
+        out.update(best_match=lb, p_type=float(p[k]), diameter_mm=float(d_mm), hw=float(hw), **sc)
+        lo, hi = 0.90 * self.dref[lb], 1.10 * self.dref[lb]  # tolerance limits are inclusive
+        out["size_result"] = "in_tolerance" if lo <= d_mm <= hi else ("oversize" if d_mm > hi else "undersize")
+        reasons = [f"{n} {sc[n]:.2f} > {self.thresholds[n]:.2f}" for n in SCORES
+                   if self.thresholds and sc[n] > self.thresholds[n]]
+        if not self.hw_range[0] <= hw <= self.hw_range[1]:
+            reasons.append(f"shape h/w {hw:.2f} outside {self.hw_range[0]:.2f}..{self.hw_range[1]:.2f}")
+        if reasons:
+            out.update(foreign_result="foreign: " + "; ".join(reasons), decision="reject_foreign")
+        else:
+            out.update(foreign_result="known type", pred_type=lb,
+                       decision="accept" if out["size_result"] == "in_tolerance" else "reject_size")
+        return out
+
+    def card(self):
+        return dict(version=self.version, created=datetime.datetime.now().isoformat(timespec="seconds"),
+                    settings=SETTINGS_VERSION, labels=self.labels,
+                    calibration={lb: dict(d_ref_mm=round(self.dref[lb], 3), min_mm=round(0.9 * self.dref[lb], 3),
+                                          max_mm=round(1.1 * self.dref[lb], 3),
+                                          px_per_mm=round(self.px_per_mm[lb], 3)) for lb in self.labels},
+                    classifier=f"StandardScaler + LogisticRegression (C=1), {len(mv.FEATURE_NAMES)} features "
+                               "per frame, probabilities averaged over the used frames of a drop",
+                    foreign_thresholds={k: round(v, 3) for k, v in self.thresholds.items()},
+                    foreign_rule=f"reject if any score > threshold ({FOREIGN_MARGIN} x max on unseen known "
+                                 f"marbles) or h/w outside {self.hw_range[0]:.2f}..{self.hw_range[1]:.2f}",
+                    mid_band=list(mv.MID_BAND), diff_offset=mv.DIFF_OFFSET, features=mv.FEATURE_NAMES)
+
+
+def out_of_fold(drops, F, folds=5, seed=0):
+    """Grouped cross-validation: result for every drop from a model that never saw its marble."""
+    y = [d["label"] for d in drops]
+    g = [marble_group(d) for d in drops]
+    res = {}
+    for tri, tei in StratifiedGroupKFold(folds, shuffle=True, random_state=seed).split(np.zeros(len(y)), y, g):
+        m = MarbleModel().fit([drops[i] for i in tri], F)
+        for i in tei:
+            d = drops[i]
+            res[d["uid"]] = m.predict(F[d["uid"]]["feats"], F[d["uid"]]["width_px"], F[d["uid"]]["height_px"])
+    return res
+
+
+def set_thresholds(model, oof):
+    model.thresholds = {n: FOREIGN_MARGIN * max(r[n] for r in oof.values()) for n in SCORES}
+
+
+def apply_thresholds(res, thresholds, hw_range):
+    """Re-decide stored out-of-fold results with given thresholds (same rule as MarbleModel.predict)."""
+    out = {}
+    for u, r in res.items():
+        r = dict(r)
+        bad = any(r[n] > thresholds[n] for n in SCORES) or not hw_range[0] <= r["hw"] <= hw_range[1]
+        r["decision"] = "reject_foreign" if bad else ("accept" if r["size_result"] == "in_tolerance" else "reject_size")
+        r["pred_type"] = "unknown" if bad else r["best_match"]
+        out[u] = r
+    return out
+
+
+# ---------------------------------------------------------------- reporting
+def report_block(title, drops, res, labels, rep, marble_ref=None):
+    dref = caliper()[0]
+    conf = np.zeros((len(labels), len(labels) + 1), int)
+    err, dec = collections.defaultdict(list), collections.Counter()
+    for d in drops:
+        r = res[d["uid"]]
+        conf[labels.index(d["label"]), labels.index(r["best_match"]) if r["pred_type"] != "unknown" else -1] += 1
+        ref = marble_ref[(d["label"], int(d["marble_no"]))] if (marble_ref and d["session"] == "main") else dref[d["label"]]
+        err[d["label"]].append((r["diameter_mm"] / ref - 1) * 100)
+        dec[(d["label"], r["decision"])] += 1
+    n_ok = np.trace(conf[:, :-1])
+    rep.append(f"\n=== {title}: {len(drops)} drops, correct type {n_ok}/{len(drops)} "
+               f"({n_ok / len(drops) * 100:.1f} %), rejected as foreign {conf[:, -1].sum()}")
+    rep.append("confusion (rows = true type, columns = predicted, last column = rejected as foreign)")
+    rep.append("        " + " ".join(f"{lb[:3]:>4}" for lb in labels) + "  for")
+    for i, lb in enumerate(labels):
+        rep.append(f"  {lb[:3]}   " + " ".join(f"{v:4d}" for v in conf[i]))
+    rep.append("diameter error % (main: vs that marble's caliper value, test: vs the type's d_ref)"
+               if marble_ref else "diameter error % vs the type's d_ref")
+    rep.append(f"  {'type':18s}  mean    sd     min     max   decisions")
+    for lb in labels:
+        e = np.array(err[lb])
+        rep.append(f"  {lb:18s} {e.mean():+5.2f} {e.std():5.2f} {e.min():+7.2f} {e.max():+7.2f}   "
+                   + ", ".join(f"{k[1]} {v}" for k, v in sorted(dec.items()) if k[0] == lb))
+
+
+def leave_one_type_out(drops, F, rep):
+    """Foreign-object test without foreign objects: for each type T, build the whole model
+    (thresholds included) WITHOUT T, then count how many drops of T are rejected as foreign."""
+    rep.append("\n=== leave-one-type-out test of the foreign rule (the left-out type plays an unknown object)")
+    rates = []
+    for lb in sorted({d["label"] for d in drops}):
+        known = [d for d in drops if d["label"] != lb]
+        unk = [d for d in drops if d["label"] == lb]
+        m = MarbleModel().fit(known, F)
+        set_thresholds(m, out_of_fold(known, F))
+        res = [m.predict(F[d["uid"]]["feats"], F[d["uid"]]["width_px"], F[d["uid"]]["height_px"]) for d in unk]
+        rej = sum(r["decision"] == "reject_foreign" for r in res)
+        acc = collections.Counter(r["best_match"][:2] for r in res if r["decision"] != "reject_foreign")
+        rates.append(rej / len(unk))
+        rep.append(f"  {lb:18s} rejected {rej:3d}/{len(unk)} ({rej / len(unk) * 100:3.0f} %)   "
+                   f"otherwise taken for: {dict(acc)}")
+    rep.append(f"  mean rejection of a never-seen type: {np.mean(rates) * 100:.0f} % "
+               "(a marble of a similar type is the hardest possible foreign object)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--extract", action="store_true", help="re-extract the features even if they exist")
+    ap.add_argument("--no-loto", action="store_true", help="skip the slow leave-one-type-out test")
+    args = ap.parse_args()
+    with open(os.path.join(HERE, "dataset", "drops.csv")) as fh:
+        drops = list(csv.DictReader(fh))
+    if args.extract or not os.path.exists(FEAT_FILE):
+        extract(drops)
+    F = load_features()
+    skipped = [d["uid"] for d in drops if F[d["uid"]]["n_used"] == 0]
+    drops = [d for d in drops if F[d["uid"]]["n_used"] > 0]
+    labels = sorted({d["label"] for d in drops})
+    tr = [d for d in drops if d["split"] == "train"]
+    va = [d for d in drops if d["split"] == "val"]
+    te = [d for d in drops if d["split"] == "test"]
+    marble_ref = caliper()[1]
+    os.makedirs(os.path.join(HERE, "model"), exist_ok=True)
+    os.makedirs(os.path.join(HERE, "results"), exist_ok=True)
+    rep = [f"train.py report {datetime.datetime.now():%Y-%m-%d %H:%M}   model {MODEL_VERSION}",
+           f"drops: {len(drops)} usable (main {len(tr) + len(va)}, test session {len(te)}); "
+           f"without a measurable frame: {skipped or 'none'}"]
+
+    # A) grouped 5-fold cross-validation over ALL drops, thresholds from the same out-of-fold scores
+    oof = out_of_fold(drops, F)
+    thr = {n: FOREIGN_MARGIN * max(r[n] for r in oof.values()) for n in SCORES}
+    hw = [F[d["uid"]]["height_px"] / F[d["uid"]]["width_px"] for d in drops]
+    oof_dec = apply_thresholds(oof, thr, (min(hw) - 0.10, max(hw) + 0.15))
+    report_block("A. grouped 5-fold CV, all drops (every result on a marble the model never saw)",
+                 drops, oof_dec, labels, rep, marble_ref)
+    report_block("A'. the same, test-session drops only", te, oof_dec, labels, rep, marble_ref)
+    # Stage 3 needs ZERO false rejects in 299 new marbles of one type: how far is each type from
+    # its limits? (diameter vs the +-10 % limits, scores vs the foreign thresholds; unseen marbles)
+    dref = caliper()[0]
+    rep.append("\n=== margins per type for Stage 3 (grouped CV, unseen marbles; larger = safer)")
+    rep.append(f"  {'type':18s} diam. dev. from d_ref %       worst z90 / thr   worst knn / thr   lowest p_type")
+    for lb in labels:
+        rr = [oof[d["uid"]] for d in drops if d["label"] == lb]
+        dev = np.array([(r["diameter_mm"] / dref[lb] - 1) * 100 for r in rr])
+        rep.append(f"  {lb:18s} sd {dev.std():4.2f}  range {dev.min():+6.2f} .. {dev.max():+6.2f}    "
+                   f"{max(r['z90'] for r in rr):5.2f} / {thr['z90']:.2f}     {max(r['knn'] for r in rr):6.1f} / "
+                   f"{thr['knn']:.1f}     {min(r['p_type'] for r in rr):.3f}")
+
+    # B) only 2 marbles per type for training (the original split): marble 3 and the test session
+    m = MarbleModel().fit(tr, F)
+    set_thresholds(m, out_of_fold(tr, F))
+    resB = {d["uid"]: m.predict(F[d["uid"]]["feats"], F[d["uid"]]["width_px"], F[d["uid"]]["height_px"])
+            for d in va + te}
+    report_block("B. trained on main marbles 1-2 only -> marble 3", va, resB, labels, rep, marble_ref)
+    report_block("B. trained on main marbles 1-2 only -> test session", te, resB, labels, rep)
+
+    if not args.no_loto:
+        leave_one_type_out(drops, F, rep)
+
+    # Model for an honest offline replay of the test session: trained on session main only
+    mo = MarbleModel().fit(tr + va, F)
+    mo.version = MODEL_VERSION + "_mainonly"
+    set_thresholds(mo, out_of_fold(tr + va, F))
+    joblib.dump(mo, os.path.join(HERE, "model", MODEL_VERSION + "_mainonly.joblib"))
+
+    # Final frozen model: everything (main + test session), thresholds from the CV scores of A
+    final = MarbleModel().fit(drops, F)
+    final.thresholds = thr
+    card = final.card()
+    rep.append(f"\n[final model {MODEL_VERSION}: trained on all {len(drops)} drops; foreign thresholds "
+               + ", ".join(f"{k} {v:.3f}" for k, v in thr.items())
+               + f"; h/w range {final.hw_range[0]:.2f}..{final.hw_range[1]:.2f}]")
+    rep.append("calibration table (d_ref = mean of the 9 caliper readings of the 3 approved marbles):")
+    for lb, c in card["calibration"].items():
+        rep.append(f"  {lb:18s} d_ref {c['d_ref_mm']:6.3f} mm   allowed {c['min_mm']:6.3f} .. {c['max_mm']:6.3f} mm"
+                   f"   scale {c['px_per_mm']:6.3f} px/mm")
+    joblib.dump(final, os.path.join(HERE, "model", MODEL_VERSION + ".joblib"))
+    with open(os.path.join(HERE, "model", "model_card.json"), "w") as fh:
+        json.dump(card, fh, indent=2)
+    with open(os.path.join(HERE, "results", "train_report.txt"), "w") as fh:
+        fh.write("\n".join(rep) + "\n")
+    print("\n".join(rep))
+    print(f"\nsaved model/{MODEL_VERSION}.joblib, model/model_card.json, results/train_report.txt")
+
+
+if __name__ == "__main__":
+    import train  # run as module "train", so the saved model refers to train.MarbleModel (loadable by inspect_marbles.py)
+    train.main()
+
+=================== view.py ===================
+"""Look at raw drop frames in colour (raw Bayer PNGs look grey in normal image viewers).
+
+    ~/uni/STB600/STB600/bin/python view.py data/lab/drops/t1_clear_catseye/t1_clear_catseye_0000
+    ~/uni/STB600/STB600/bin/python view.py data/lab/drops/t1_clear_catseye/t1_clear_catseye_0000/f007.png
+    ~/uni/STB600/STB600/bin/python view.py data/lab/drops/t1_clear_catseye/t1_clear_catseye_0000 --export
+
+Keys: n or SPACE = next frame, p = previous, s = save this frame as colour PNG
+(next to it, as fNNN_color.png), q / ESC = quit.
+--export writes colour copies of all frames of the drop into <drop>/color/ and exits.
+"""
+
+import argparse
+import os
+
+import cv2
+
+from marble_io import draw_text, read_json, to_bgr
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("path", help="a drop folder, or one frame PNG inside a drop folder")
+    ap.add_argument("--export", action="store_true", help="write colour PNGs of all frames to <drop>/color/")
+    args = ap.parse_args()
+
+    path = args.path.rstrip("/")
+    drop = path if os.path.isdir(path) else os.path.dirname(path)
+    meta = read_json(os.path.join(drop, "meta.json"))
+    pix = meta.get("demosaic_as") or meta["pixel_format"]
+    files = [f["file"] for f in meta["frames"]]
+    i = files.index(os.path.basename(path)) if path.endswith(".png") else 0
+
+    def load(k):
+        return to_bgr(cv2.imread(os.path.join(drop, files[k]), cv2.IMREAD_UNCHANGED), pix)
+
+    if args.export:
+        out = os.path.join(drop, "color")
+        os.makedirs(out, exist_ok=True)
+        for k, f in enumerate(files):
+            cv2.imwrite(os.path.join(out, f), load(k))
+        print(f"{len(files)} colour frames written to {out}")
+        return
+
+    win = "view (n/SPACE next, p previous, s save colour PNG, q quit)"
+    cv2.namedWindow(win, cv2.WINDOW_NORMAL)
+    while True:
+        img = load(i)
+        disp = img.copy()
+        fr = meta["frames"][i]
+        draw_text(disp, [f"{meta['drop_id']}  {files[i]}  ({i + 1}/{len(files)})   detected area {fr['area']}"])
+        cv2.imshow(win, disp)
+        k = cv2.waitKey(0) & 0xFF
+        if k in (27, ord("q")) or cv2.getWindowProperty(win, cv2.WND_PROP_VISIBLE) < 1:
+            break
+        elif k in (ord("n"), ord(" ")):
+            i = (i + 1) % len(files)
+        elif k == ord("p"):
+            i = (i - 1) % len(files)
+        elif k == ord("s"):
+            p = os.path.join(drop, files[i].replace(".png", "_color.png"))
+            cv2.imwrite(p, img)
+            print("saved", p)
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
+

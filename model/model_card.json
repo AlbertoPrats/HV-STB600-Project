@@ -1,0 +1,143 @@
+{
+  "version": "marble_model_v1",
+  "created": "2026-12-15T16:45:22",
+  "settings": "camera_v1_final.pfs (764 us, 17 dB), ROI 192 124 408 1248, detector thresh 25",
+  "labels": [
+    "t1_clear_catseye",
+    "t2_blue_solid",
+    "t3_blue_speckled",
+    "t4_red_speckled",
+    "t5_teal_solid",
+    "t6_clear_orange",
+    "t7_white_line",
+    "t8_orange_swirl"
+  ],
+  "calibration": {
+    "t1_clear_catseye": {
+      "d_ref_mm": 16.011,
+      "min_mm": 14.41,
+      "max_mm": 17.612,
+      "px_per_mm": 13.375
+    },
+    "t2_blue_solid": {
+      "d_ref_mm": 16.456,
+      "min_mm": 14.81,
+      "max_mm": 18.101,
+      "px_per_mm": 13.909
+    },
+    "t3_blue_speckled": {
+      "d_ref_mm": 15.833,
+      "min_mm": 14.25,
+      "max_mm": 17.417,
+      "px_per_mm": 13.814
+    },
+    "t4_red_speckled": {
+      "d_ref_mm": 15.967,
+      "min_mm": 14.37,
+      "max_mm": 17.563,
+      "px_per_mm": 13.902
+    },
+    "t5_teal_solid": {
+      "d_ref_mm": 15.811,
+      "min_mm": 14.23,
+      "max_mm": 17.392,
+      "px_per_mm": 14.125
+    },
+    "t6_clear_orange": {
+      "d_ref_mm": 15.956,
+      "min_mm": 14.36,
+      "max_mm": 17.551,
+      "px_per_mm": 13.113
+    },
+    "t7_white_line": {
+      "d_ref_mm": 16.311,
+      "min_mm": 14.68,
+      "max_mm": 17.942,
+      "px_per_mm": 13.424
+    },
+    "t8_orange_swirl": {
+      "d_ref_mm": 15.644,
+      "min_mm": 14.08,
+      "max_mm": 17.209,
+      "px_per_mm": 14.088
+    }
+  },
+  "classifier": "StandardScaler + LogisticRegression (C=1), 64 features per frame, probabilities averaged over the used frames of a drop",
+  "foreign_thresholds": {
+    "z90": 5.139,
+    "knn": 71.588,
+    "unsure": 0.518
+  },
+  "foreign_rule": "reject if any score > threshold (1.1 x max on unseen known marbles) or h/w outside 0.84..1.24",
+  "mid_band": [
+    205,
+    1005
+  ],
+  "diff_offset": 25,
+  "features": [
+    "L_mean",
+    "a_mean",
+    "b_mean",
+    "L_std",
+    "a_std",
+    "b_std",
+    "L_p10",
+    "a_p10",
+    "b_p10",
+    "L_p50",
+    "a_p50",
+    "b_p50",
+    "L_p90",
+    "a_p90",
+    "b_p90",
+    "ab_hist_0_0",
+    "ab_hist_0_1",
+    "ab_hist_0_2",
+    "ab_hist_0_3",
+    "ab_hist_0_4",
+    "ab_hist_0_5",
+    "ab_hist_1_0",
+    "ab_hist_1_1",
+    "ab_hist_1_2",
+    "ab_hist_1_3",
+    "ab_hist_1_4",
+    "ab_hist_1_5",
+    "ab_hist_2_0",
+    "ab_hist_2_1",
+    "ab_hist_2_2",
+    "ab_hist_2_3",
+    "ab_hist_2_4",
+    "ab_hist_2_5",
+    "ab_hist_3_0",
+    "ab_hist_3_1",
+    "ab_hist_3_2",
+    "ab_hist_3_3",
+    "ab_hist_3_4",
+    "ab_hist_3_5",
+    "ab_hist_4_0",
+    "ab_hist_4_1",
+    "ab_hist_4_2",
+    "ab_hist_4_3",
+    "ab_hist_4_4",
+    "ab_hist_4_5",
+    "ab_hist_5_0",
+    "ab_hist_5_1",
+    "ab_hist_5_2",
+    "ab_hist_5_3",
+    "ab_hist_5_4",
+    "ab_hist_5_5",
+    "dark_frac",
+    "bright_frac",
+    "ratio_B",
+    "ratio_G",
+    "ratio_R",
+    "ratio_B_std",
+    "ratio_G_std",
+    "ratio_R_std",
+    "detail_L_std",
+    "grad_x_mean",
+    "detail_ab_mean",
+    "detail_L_frac",
+    "grad_x_frac"
+  ]
+}

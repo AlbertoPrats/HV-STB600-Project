@@ -1,0 +1,22 @@
+evaluation of runs/rehearsal_stage2: 151 trials
+objects dropped 151, results 151: OK, exactly one result per object
+
+per ground truth:   n  type-correct  accept  reject_size  reject_foreign  errors   diameter mm (mean +- sd)
+  foreign             21        -        0        0          21         0     15.82 +- 0.94
+  oversize            16        -        0       15           1         1     20.51 +- 1.05
+  t1_clear_catseye    13       13       13        0           0         0     15.97 +- 0.36
+  t2_blue_solid       15       15       15        0           0         0     16.54 +- 0.37
+  t3_blue_speckled    13       13       13        0           0         0     15.83 +- 0.17
+  t4_red_speckled     14       14       14        0           0         0     15.53 +- 0.39
+  t5_teal_solid       16       16       16        0           0         0     15.72 +- 0.24
+  t6_clear_orange     12       12       12        0           0         0     15.72 +- 0.31
+  t7_white_line       15       15       15        0           0         0     16.60 +- 0.26
+  t8_orange_swirl     16       16       16        0           0         0     15.76 +- 0.39
+
+errors by type:
+  oversize rejected as foreign (still rejected): 1
+      rehearsal_stage2-0126 (oversize -> unknown, 21.901 mm, reject_foreign)
+
+Stage 1 criterion (correct type for every known marble): 114/114 PASS
+Stage 2 criterion (every decision right): 151/151 PASS
+processing time per object: median 138 ms, max 203 ms
