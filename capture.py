@@ -20,10 +20,11 @@ Keys in the live window (press h to show them on screen):
     o         draw the detection ROI with the mouse (ENTER to accept, c to cancel)
     s         save a still frame (setup photos, a marble held still ...)
     r         record a few seconds of continuous raw video
-    e / E     exposure shorter / longer        g / G   gain lower / higher
-    t / T     trigger threshold lower / higher  a / A  minimum blob area lower / higher
+    e / d     exposure longer (brighter) / shorter (darker)
+    g / v     gain higher (brighter) / lower (darker)
+    i / k     trigger threshold higher / lower    a / z  minimum blob area higher / lower
     w         camera auto white balance once (point it at the white background)
-    k         cycle Bayer pattern used for display (only if colours look wrong)
+    c         cycle Bayer pattern used for display (only if colours look wrong)
     f         toggle 1:1 zoom on the ROI (for focusing)
     h         help overlay              q / ESC  quit (settings are saved)
 """
@@ -74,10 +75,21 @@ class BaslerCamera:
         if args.load_pfs:  # reproduce a previously saved setup exactly
             pylon.FeaturePersistence.Load(args.load_pfs, self.cam.GetNodeMap(), True)
         self._configure(args)
-        self.cam.MaxNumBuffer.Value = 200  # absorb short stalls of the Python loop
+        # Buffers absorb short stalls of the Python loop, but they must fit in the kernel's
+        # USB memory (usbfs_memory_mb): use ~400 MB worth, 10..200 buffers.
+        frame_bytes = self.get("PayloadSize") or self.cam.Width.Value * self.cam.Height.Value
+        self.cam.MaxNumBuffer.Value = int(min(200, max(10, 400e6 // frame_bytes)))
+        try:
+            usbfs = int(open("/sys/module/usbcore/parameters/usbfs_memory_mb").read())
+            if usbfs < 500:
+                print(f"\n  WARNING: usbfs_memory_mb = {usbfs} (too small, the stream will break up). Run:\n"
+                      "  sudo sh -c 'echo 1000 > /sys/module/usbcore/parameters/usbfs_memory_mb'\n")
+        except OSError:
+            pass
         self.cam.StartGrabbing(pylon.GrabStrategy_OneByOne)
         self.last_id = None
         self.skipped = 0
+        self.errors, self.bad_in_row = 0, 0
 
     # -- generic GenICam node access (USB and GigE cameras name things differently)
     def node(self, *names):
@@ -98,8 +110,11 @@ class BaslerCamera:
         try:
             if hasattr(nd, "Min") and not isinstance(value, (str, bool)):
                 value = min(max(value, nd.Min), nd.Max)
-                if hasattr(nd, "Inc") and isinstance(nd.Value, int):
-                    inc = nd.Inc or 1
+                if isinstance(nd.Value, int):  # only integer nodes have an increment
+                    try:
+                        inc = nd.Inc or 1
+                    except Exception:
+                        inc = 1
                     value = int(nd.Min + round((value - nd.Min) / inc) * inc)
             nd.Value = value
             return nd.Value
@@ -173,8 +188,17 @@ class BaslerCamera:
             return None, None
         try:
             if not r.GrabSucceeded():
-                print("  grab error:", r.ErrorDescription)
+                self.errors += 1
+                self.bad_in_row += 1
+                if self.errors <= 5 or self.errors % 100 == 0:
+                    print(f"  grab error #{self.errors}:", r.ErrorDescription)
+                if self.bad_in_row >= 10:  # stream broken: restart it
+                    print("  restarting the image stream")
+                    self.cam.StopGrabbing()
+                    self.cam.StartGrabbing(self.pylon.GrabStrategy_OneByOne)
+                    self.bad_in_row, self.last_id = 0, None
                 return None, None
+            self.bad_in_row = 0
             img = r.Array.copy()  # copy: the buffer goes back to the camera on Release()
             fid = r.BlockID if r.BlockID else r.ImageNumber
             if self.last_id is not None and fid > self.last_id + 1:
@@ -198,7 +222,19 @@ class BaslerCamera:
         return {k: v for k, v in s.items() if v is not None}
 
     def save_pfs(self, path):
-        self.pylon.FeaturePersistence.Save(path, self.cam.GetNodeMap())
+        """Dump all camera features to a .pfs file. ace 2 cameras refuse this while
+        streaming, so pause the stream around it. Never crash the capture over it."""
+        grabbing = self.cam.IsGrabbing()
+        try:
+            if grabbing:
+                self.cam.StopGrabbing()
+            self.pylon.FeaturePersistence.Save(path, self.cam.GetNodeMap())
+        except Exception as e:
+            print(f"  (camera.pfs not saved: {e}; session.json still has the settings)")
+        finally:
+            if grabbing:
+                self.cam.StartGrabbing(self.pylon.GrabStrategy_OneByOne)
+                self.last_id = None  # frame numbering restarts
 
     def close(self):
         self.cam.StopGrabbing()
@@ -454,6 +490,8 @@ def main():
     ap.add_argument("--height", type=int, default=None, help="sensor AOI height (smaller = faster)")
     ap.add_argument("--offset-x", type=int, default=None)
     ap.add_argument("--offset-y", type=int, default=None)
+    ap.add_argument("--roi", type=int, nargs=4, default=None, metavar=("X", "Y", "W", "H"),
+                    help="detection ROI in image pixels (instead of drawing it with o)")
     ap.add_argument("--pre", type=int, default=5, help="frames kept before the trigger")
     ap.add_argument("--post", type=int, default=5, help="quiet frames that end a passage")
     ap.add_argument("--merge", type=float, default=0.6, help="seconds: a re-trigger within this gap "
@@ -492,18 +530,19 @@ def main():
     pixfmt = cam.pixel_format
     demosaic_as = sess.get("demosaic_as", pixfmt) if pixfmt.startswith("Bayer") else pixfmt
     det = DropDetector(first.shape, thresh=sess.get("thresh", 25), min_area=sess.get("min_area", 15),
-                       roi=sess.get("roi") if sess.get("frame_shape") == list(first.shape) else None,
+                       roi=args.roi or (sess.get("roi") if sess.get("frame_shape") == list(first.shape) else None),
                        bayer=pixfmt.startswith("Bayer"))
     writer = Writer()
 
-    def save_session():
+    def save_session(pfs=False):
         sess.update(dict(camera_model=cam.model, camera_serial=cam.serial, pixel_format=pixfmt,
                          demosaic_as=demosaic_as, frame_shape=list(first.shape), roi=det.roi,
                          thresh=det.thresh, min_area=det.min_area, detector_scale=det.scale,
                          camera=cam.settings(), updated=datetime.datetime.now().isoformat(timespec="seconds"),
                          args={k: v for k, v in vars(args).items() if k not in ("data",)}))
         write_json(sess_file, sess)
-        cam.save_pfs(os.path.join(session, "camera.pfs"))
+        if pfs:  # pauses the stream, so only at start and at quit
+            cam.save_pfs(os.path.join(session, "camera.pfs"))
 
     def grab_burst(n):
         out = []
@@ -527,7 +566,7 @@ def main():
         print(f"  background captured (bg_{idx:03d}.png)")
 
     capture_background()
-    save_session()
+    save_session(pfs=True)
 
     li = 0
     counts = {lb: count_drops(session, lb) for lb in labels}
@@ -537,6 +576,7 @@ def main():
     event, quiet, gap_until, segments = None, 0, None, 0
     recording = None
     last_saved = []  # stack of saved drop dirs (for undo)
+    used_idx = {}  # label -> last drop number handed out in this run
     stats = collections.deque(maxlen=200)
     last_area, last_bbox, latest = 0, None, first
     t_last_show, t_start, preview_seen = 0.0, time.time(), 0
@@ -555,7 +595,10 @@ def main():
         nonlocal event
         label = labels[li]
         ldir = os.path.join(session, "drops", label)
-        idx = next_index(ldir, label)
+        # the folder is created later by the writer thread, so also remember the numbers
+        # handed out in this run (two quick drops must never get the same number)
+        idx = max(next_index(ldir, label), used_idx.get(label, -1) + 1)
+        used_idx[label] = idx
         ddir = os.path.join(ldir, f"{label}_{idx:04d}")
         frames_meta = []
         for i, (_, inf) in enumerate(event):
@@ -666,9 +709,10 @@ def main():
                 f"[{li + 1}] {labels[li]}   drops: {counts.get(labels[li], 0)}   "
                 f"{'ARMED' if armed else 'disarmed (SPACE)'}{'   REC' if recording else ''}",
                 f"exp {cam.exposure:.0f} us   gain {cam.gain:.1f}   {fps:.0f} fps   lost {cam.skipped}   "
+                f"errors {getattr(cam, 'errors', 0)}   "
                 f"queue {writer.q.qsize()}",
                 f"fg area {last_area} (min {det.min_area})   thresh {det.thresh}   "
-                f"focus {sharp:.0f}   saturated {sat:.1f}%   {pixfmt}->{demosaic_as}",
+                f"focus {sharp:.0f}   brightness {g.mean():.0f} (aim 170-200)   saturated {sat:.1f}%",
             ]
             put_text(disp, lines, color=(0, 0, 255) if armed else (0, 255, 0))
             if status_msg and now < status_until:
@@ -710,7 +754,7 @@ def main():
                 flash("new background")
             elif ch == "o":
                 big = to_bgr(latest, demosaic_as)
-                s = min(1.0, 1100 / big.shape[1])
+                s = min(1.0, 1000 / big.shape[1], 750 / big.shape[0])  # must fit on a laptop screen
                 r = cv2.selectROI("draw ROI, ENTER = ok, c = cancel",
                                   cv2.resize(big, None, fx=s, fy=s), showCrosshair=False)
                 cv2.destroyWindow("draw ROI, ENTER = ok, c = cancel")
@@ -734,18 +778,24 @@ def main():
                                  until=now + args.record_seconds)
                 os.makedirs(recording["dir"], exist_ok=True)  # reserve the number
                 flash(f"recording {args.record_seconds:.0f} s ...")
-            elif ch in "eE":
-                cam.set_exposure(cam.exposure * (0.8 if ch == "e" else 1.25))
-            elif ch in "gG":
-                cam.set_gain(cam.gain + (-1 if ch == "g" else 1))
-            elif ch in "tT":
-                det.thresh = max(3, det.thresh + (-2 if ch == "t" else 2))
-            elif ch in "aA":
-                det.min_area = max(2, int(det.min_area * (0.8 if ch == "a" else 1.25)) + (ch == "A"))
+            # No Shift combinations: the window does not report Shift, so "E" arrived as "e".
+            # Key = more, the key below it on the keyboard = less.
+            elif ch in "ed":
+                cam.set_exposure(cam.exposure * (1.25 if ch == "e" else 0.8))
+                flash(f"exposure {cam.exposure:.0f} us")
+            elif ch in "gv":
+                cam.set_gain(cam.gain + (1 if ch == "g" else -1))
+                flash(f"gain {cam.gain:.1f} dB")
+            elif ch in "ik":
+                det.thresh = max(3, det.thresh + (2 if ch == "i" else -2))
+                flash(f"trigger threshold {det.thresh}")
+            elif ch in "az":
+                det.min_area = max(2, int(det.min_area * 1.25) + 1 if ch == "a" else int(det.min_area * 0.8))
+                flash(f"minimum blob area {det.min_area}")
             elif ch == "w":
                 cam.white_balance_once()
                 flash("auto white balance once")
-            elif ch == "k" and pixfmt.startswith("Bayer"):
+            elif ch == "c" and pixfmt.startswith("Bayer"):
                 pats = [p + "8" for p in BAYER_CODES]
                 demosaic_as = pats[(pats.index(demosaic_as) + 1) % 4] if demosaic_as in pats else pats[0]
                 flash(f"displaying as {demosaic_as}")
@@ -753,13 +803,13 @@ def main():
                 zoom = not zoom
             elif ch == "h":
                 show_help = not show_help
-            if ch in "eEgGtTaAwk":
+            if ch in "edgvikazwc":
                 save_session()
     finally:
         if event is not None:
             finish_event()
         print("saving session settings, finishing writes ...")
-        save_session()
+        save_session(pfs=True)
         writer.q.join()
         cam.close()
         cv2.destroyAllWindows()
