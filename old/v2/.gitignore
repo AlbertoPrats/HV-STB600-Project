@@ -1,0 +1,4 @@
+work/
+runs/*/trials/
+__pycache__/
+*.pyc

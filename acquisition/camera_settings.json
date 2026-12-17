@@ -1,0 +1,54 @@
+{
+  "camera": {
+    "pixel_format": "BayerRG8",
+    "width": 1000,
+    "height": 384,
+    "offset_x": 616,
+    "offset_y": 820,
+    "exposure_us": 50.0,
+    "gain_db": 12.0,
+    "gamma": 1.0,
+    "black_level": 0.0,
+    "balance_ratio": {
+      "Red": 1.0479,
+      "Green": 1.0,
+      "Blue": 0.9929
+    },
+    "reverse_x": false,
+    "reverse_y": false
+  },
+  "view": {
+    "rotate": 0
+  },
+  "detection": {
+    "subsample": 4,
+    "diff_thresh": 25,
+    "min_pixels": 640,
+    "bg_alpha": 0.05,
+    "pre_frames": 4,
+    "post_frames": 4,
+    "min_frames": 2,
+    "max_frames": 300
+  },
+  "capture": {
+    "labels": [
+      "t1_clear_catseye",
+      "t2_blue_solid",
+      "t3_blue_speckled",
+      "t4_red_speckled",
+      "t5_teal_solid",
+      "t6_clear_orange",
+      "t7_white_swirl",
+      "t8_orange_swirl"
+    ],
+    "out_dir": "../data/raw",
+    "save_mode": "bayer",
+    "png_compression": 1
+  },
+  "info": {
+    "model": "a2A2448-75ucPRO",
+    "serial": "40348543",
+    "resulting_fps": 310.4,
+    "saved_at": "2026-12-16T15:52:10"
+  }
+}

@@ -1,0 +1,17 @@
+# One label per line. Keys 1..9,0 select the first ten; [ and ] step through all.
+# The folder name = ground-truth label. Rename freely BEFORE the first drop of a type
+# (e.g. once you see the real marbles); do not rename once drops are saved.
+# Type numbers follow the project brief. CHECK t6/t8 against the real marbles before the first drop
+# (in the first session their names were swapped): t6 = clear with orange flame, t8 = orange with black swirl.
+t1_clear_catseye      # clear glass, orange+blue cat's eye
+t2_blue_solid         # opaque light blue
+t3_blue_speckled      # blue/white speckled
+t4_red_speckled       # orange-red speckled
+t5_teal_solid         # dark teal/green, glossy
+t6_clear_orange       # clear with orange flame inside
+t7_white_line         # white with black line
+t8_orange_swirl       # orange with black swirl line
+oversize              # larger challenge marbles (any type): put the type in the notes
+foreign               # plastic balls and other foreign objects
+empty                 # no object: false-trigger checks (hand near pipe, light flicker)
+setup                 # use with key s: stills of the empty scene and the setup

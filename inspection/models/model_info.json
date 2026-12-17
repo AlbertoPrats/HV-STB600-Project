@@ -1,0 +1,125 @@
+{
+  "version": "mnv2-frozen-20261216_2041-15b5961f",
+  "created": "2026-12-16T20:44:27",
+  "labels": [
+    "t1_clear_catseye",
+    "t2_blue_solid",
+    "t3_blue_speckled",
+    "t4_red_speckled",
+    "t5_teal_solid",
+    "t6_clear_orange",
+    "t7_white_swirl",
+    "t8_orange_swirl"
+  ],
+  "img": 224,
+  "input": "RGB float 0-255 (BGR crop reversed), 224x224",
+  "crop": {
+    "method": "marble_vision.crop_object (scale-normalised, replicate border)",
+    "margin": 1.25
+  },
+  "backbone": "MobileNetV2 ImageNet, frozen, global average pooling (1280-d)",
+  "head": {
+    "dropout": 0.3,
+    "l2": 0.0001,
+    "epochs": 46
+  },
+  "augmentation": {
+    "copies": 6,
+    "rotation": "0-360",
+    "flip": true,
+    "scale": "+/-8%",
+    "edge_cut_p": 0.35,
+    "shift": "+/-4%",
+    "gain": "0.85-1.15 x colour 0.95-1.05",
+    "contrast": "0.9-1.1",
+    "noise_sigma": 2.0
+  },
+  "ood_thresholds": {
+    "maha": 59.983768463134766,
+    "knn": 0.2456885576248169
+  },
+  "ood_margin": 1.25,
+  "knn_k": 5,
+  "conf_min": 0.6,
+  "dataset": {
+    "path": "/home/alberto/uni/STB600/STB600/HV-STB600-Project/data/dataset",
+    "n_drops": 738,
+    "n_crops": 4202
+  },
+  "metrics": {
+    "val": {
+      "crop_acc": 1.0,
+      "drop_acc": 1.0,
+      "n_drops": 112,
+      "false_foreign": 0,
+      "max_scores": {
+        "maha": 47.98701477050781,
+        "knn": 0.19655084609985352
+      },
+      "min_conf": 0.8287693858146667
+    },
+    "test": {
+      "crop_acc": 0.9983974358974359,
+      "drop_acc": 1.0,
+      "n_drops": 111,
+      "false_foreign": 0,
+      "max_scores": {
+        "maha": 51.1627197265625,
+        "knn": 0.19752979278564453
+      },
+      "min_conf": 0.9049959182739258
+    },
+    "ood_empty": 1.0,
+    "ood_CIFAR-10": 1.0,
+    "leave_one_type_out": {
+      "t1_clear_catseye": {
+        "detected": 4,
+        "n": 13,
+        "false_foreign_known": 0,
+        "n_known": 98
+      },
+      "t2_blue_solid": {
+        "detected": 1,
+        "n": 15,
+        "false_foreign_known": 0,
+        "n_known": 96
+      },
+      "t3_blue_speckled": {
+        "detected": 12,
+        "n": 14,
+        "false_foreign_known": 0,
+        "n_known": 97
+      },
+      "t4_red_speckled": {
+        "detected": 4,
+        "n": 13,
+        "false_foreign_known": 0,
+        "n_known": 98
+      },
+      "t5_teal_solid": {
+        "detected": 2,
+        "n": 14,
+        "false_foreign_known": 0,
+        "n_known": 97
+      },
+      "t6_clear_orange": {
+        "detected": 9,
+        "n": 15,
+        "false_foreign_known": 0,
+        "n_known": 96
+      },
+      "t7_white_swirl": {
+        "detected": 15,
+        "n": 15,
+        "false_foreign_known": 0,
+        "n_known": 96
+      },
+      "t8_orange_swirl": {
+        "detected": 9,
+        "n": 12,
+        "false_foreign_known": 0,
+        "n_known": 99
+      }
+    }
+  }
+}

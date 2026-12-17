@@ -1,0 +1,24 @@
+evaluation of runs/rehearsal: 152 results
+objects dropped 152 -> results 152: one result per object, nothing missed, no duplicates
+
+ground truth         n  type ok  accept  size-rej  foreign-rej  errors  diameter mm
+foreign             22        -       1         2           19       3  14.80 +- 1.93
+oversize            16        -       0        16            0       0  20.53 +- 0.85
+t1_clear_catseye    13       13      13         0            0       0  16.24 +- 0.29
+t2_blue_solid       15       15      15         0            0       0  16.65 +- 0.33
+t3_blue_speckled    13       13      13         0            0       0  15.95 +- 0.18
+t4_red_speckled     14       13      14         0            0       1  15.81 +- 0.37
+t5_teal_solid       16       16      16         0            0       0  15.83 +- 0.17
+t6_clear_orange     12       11      12         0            0       1  15.79 +- 0.23
+t7_white_line       15       15      15         0            0       0  16.48 +- 0.17
+t8_orange_swirl     16       16      16         0            0       0  15.58 +- 0.31
+
+errors by kind:
+  foreign rejected as out of size: 2
+  foreign accepted: 1
+  wrong type (t4 -> t6): 1
+  wrong type (t6 -> t4): 1
+
+Stage 1 (one result per drop, correct type): 112/114 FAIL
+Stage 2 (every accept/reject right): 149/152 FAIL   (a reject for the 'other' reason still counts as a correct reject)
+processing time per object: median 208 ms, max 323 ms

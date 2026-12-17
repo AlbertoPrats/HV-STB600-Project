@@ -1,0 +1,31 @@
+Marble CNN mnv2-frozen-20261216_2041-15b5961f
+trained 2026-12-16T20:41:32, 2942 train crops x 7 (augmented), head epochs 46
+
+val: per crop 1.0000, per drop 1.0000 (112 drops), false foreign 0, min conf 0.829, max scores maha 48 (thr 60), knn 0.197 (thr 0.246)
+test: per crop 0.9984, per drop 1.0000 (111 drops), false foreign 0, min conf 0.905, max scores maha 51.2 (thr 60), knn 0.198 (thr 0.246)
+
+test confusion (rows = truth, columns = prediction, per drop)
+                   t1_  t2_  t3_  t4_  t5_  t6_  t7_  t8_
+t1_clear_catseye    13    0    0    0    0    0    0    0
+t2_blue_solid        0   15    0    0    0    0    0    0
+t3_blue_speckled     0    0   14    0    0    0    0    0
+t4_red_speckled      0    0    0   13    0    0    0    0
+t5_teal_solid        0    0    0    0   14    0    0    0
+t6_clear_orange      0    0    0    0    0   15    0    0
+t7_white_swirl       0    0    0    0    0    0   15    0
+t8_orange_swirl      0    0    0    0    0    0    0   12
+
+FOREIGN DETECTION (Mahalanobis or k-NN > 1.25 x max val-drop score, or conf < 0.6)
+  empty background crops: 200/200 flagged foreign
+  CIFAR-10 images: 200/200 flagged foreign
+  leave-one-type-out (head + statistics refit on 7 types; the 8th is unseen):
+    unseen t1_clear_catseye  :  4/13 test drops flagged foreign (else called t6_clear_orange); known types falsely flagged 0/98
+    unseen t2_blue_solid     :  1/15 test drops flagged foreign (else called t5_teal_solid); known types falsely flagged 0/96
+    unseen t3_blue_speckled  : 12/14 test drops flagged foreign (else called t4_red_speckled); known types falsely flagged 0/97
+    unseen t4_red_speckled   :  4/13 test drops flagged foreign (else called t3_blue_speckled); known types falsely flagged 0/98
+    unseen t5_teal_solid     :  2/14 test drops flagged foreign (else called t2_blue_solid); known types falsely flagged 0/97
+    unseen t6_clear_orange   :  9/15 test drops flagged foreign (else called t1_clear_catseye); known types falsely flagged 0/96
+    unseen t7_white_swirl    : 15/15 test drops flagged foreign (else called t1_clear_catseye); known types falsely flagged 0/96
+    unseen t8_orange_swirl   :  9/12 test drops flagged foreign (else called t2_blue_solid); known types falsely flagged 0/99
+
+total time 3028 s

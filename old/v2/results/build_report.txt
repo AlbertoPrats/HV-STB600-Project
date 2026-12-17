@@ -1,0 +1,112 @@
+v2 build report: 597 drops (main 483, test 114)
+diameter error: main drops vs that marble's own caliper value, test drops vs the type's d_ref
+
+################ type rule: nearest_mean
+
+=== 1a. marbles 1+2 -> marble 3: 163 drops
+correct type 157/163 (96.3 %)
+  type                 n  correct  wrong(as)               foreign  size-rej   diameter error % (mean, sd, min, max)
+  t1_clear_catseye    20     20    {}                         0       0     +0.66  1.25  -1.69  +2.56
+  t2_blue_solid       20     20    {}                         0       0     +0.45  0.56  -0.49  +1.48
+  t3_blue_speckled    20     20    {}                         0       0     +0.24  0.66  -0.81  +1.64
+  t4_red_speckled     20     20    {}                         0       0     +5.20  1.56  +1.64  +7.78
+  t5_teal_solid       22     22    {}                         0       0     +1.56  0.93  -0.62  +3.03
+  t6_clear_orange     20     20    {}                         0       0     +1.61  0.76  +0.31  +4.17
+  t7_white_line       21     15    {'t1': 6}                  0       0     +4.89  0.86  +3.35  +6.79
+  t8_orange_swirl     20     20    {}                         0       0     +0.07  1.07  -2.30  +2.23
+
+=== 1b. marbles 1+2 -> test session: 114 drops
+correct type 102/114 (89.5 %)
+  type                 n  correct  wrong(as)               foreign  size-rej   diameter error % (mean, sd, min, max)
+  t1_clear_catseye    13     12    {'t3': 1}                  0       0     +1.31  1.86  -2.23  +4.96
+  t2_blue_solid       15     15    {}                         0       0     +1.54  2.04  -0.45  +7.13
+  t3_blue_speckled    13      9    {'t2': 4}                  0       0     +0.49  0.95  -0.80  +1.87
+  t4_red_speckled     14     13    {'t6': 1}                  0       0     +0.94  2.20  -3.26  +4.46
+  t5_teal_solid       16     16    {}                         0       0     +0.55  1.08  -1.18  +3.60
+  t6_clear_orange     12     10    {'t4': 2}                  0       0     -0.53  1.47  -3.43  +1.89
+  t7_white_line       15     11    {'t1': 4}                  0       0     +2.09  1.15  +0.76  +4.95
+  t8_orange_swirl     16     16    {}                         0       0     -0.33  1.96  -4.55  +2.01
+
+=== 2. leave-one-marble-out, all drops: 597 drops
+correct type 583/597 (97.7 %)
+  type                 n  correct  wrong(as)               foreign  size-rej   diameter error % (mean, sd, min, max)
+  t1_clear_catseye    73     71    {'t4': 1, 't3': 1}         0       0     +0.13  1.43  -4.15  +4.79
+  t2_blue_solid       75     74    {'t3': 1}                  0       0     +0.34  1.72  -2.62  +6.74
+  t3_blue_speckled    73     71    {'t2': 2}                  0       0     +0.15  1.19  -2.20  +3.08
+  t4_red_speckled     74     69    {'t1': 3, 't6': 2}         0       0     +0.70  3.97  -6.06  +7.78
+  t5_teal_solid       78     78    {}                         0       0     +0.08  1.42  -2.84  +3.17
+  t6_clear_orange     72     70    {'t4': 2}                  0       0     -0.46  1.99  -5.42  +4.17
+  t7_white_line       76     74    {'t1': 2}                  0       0     -0.36  3.80  -6.35  +6.28
+  t8_orange_swirl     76     76    {}                         0       0     -0.17  1.36  -4.61  +2.65
+
+################ type rule: knn
+
+=== 1a. marbles 1+2 -> marble 3: 163 drops
+correct type 163/163 (100.0 %)
+  type                 n  correct  wrong(as)               foreign  size-rej   diameter error % (mean, sd, min, max)
+  t1_clear_catseye    20     20    {}                         0       0     +0.66  1.25  -1.69  +2.56
+  t2_blue_solid       20     20    {}                         0       0     +0.45  0.56  -0.49  +1.48
+  t3_blue_speckled    20     20    {}                         0       0     +0.24  0.66  -0.81  +1.64
+  t4_red_speckled     20     20    {}                         0       0     +5.20  1.56  +1.64  +7.78
+  t5_teal_solid       22     22    {}                         0       0     +1.56  0.93  -0.62  +3.03
+  t6_clear_orange     20     20    {}                         0       0     +1.61  0.76  +0.31  +4.17
+  t7_white_line       21     21    {}                         0       0     +4.59  0.85  +3.26  +6.28
+  t8_orange_swirl     20     20    {}                         0       0     +0.07  1.07  -2.30  +2.23
+
+=== 1b. marbles 1+2 -> test session: 114 drops
+correct type 110/114 (96.5 %)
+  type                 n  correct  wrong(as)               foreign  size-rej   diameter error % (mean, sd, min, max)
+  t1_clear_catseye    13     13    {}                         0       0     +1.58  1.84  -2.23  +4.96
+  t2_blue_solid       15     15    {}                         0       0     +1.54  2.04  -0.45  +7.13
+  t3_blue_speckled    13     12    {'t2': 1}                  0       0     +0.68  1.05  -0.80  +2.22
+  t4_red_speckled     14     13    {'t6': 1}                  0       0     +0.94  2.20  -3.26  +4.46
+  t5_teal_solid       16     16    {}                         0       0     +0.55  1.08  -1.18  +3.60
+  t6_clear_orange     12     10    {'t4': 2}                  0       0     -0.53  1.47  -3.43  +1.89
+  t7_white_line       15     15    {}                         0       0     +1.82  1.05  +0.76  +3.91
+  t8_orange_swirl     16     16    {}                         0       0     -0.33  1.96  -4.55  +2.01
+
+=== 2. leave-one-marble-out, all drops: 597 drops
+correct type 594/597 (99.5 %)
+  type                 n  correct  wrong(as)               foreign  size-rej   diameter error % (mean, sd, min, max)
+  t1_clear_catseye    73     73    {}                         0       0     +0.21  1.38  -2.39  +4.79
+  t2_blue_solid       75     75    {}                         0       0     +0.34  1.72  -2.62  +6.74
+  t3_blue_speckled    73     73    {}                         0       0     +0.18  1.23  -2.20  +3.08
+  t4_red_speckled     74     72    {'t6': 2}                  0       0     +0.51  4.13  -6.06  +7.78
+  t5_teal_solid       78     78    {}                         0       0     +0.08  1.42  -2.84  +3.17
+  t6_clear_orange     72     71    {'t4': 1}                  0       0     -0.40  1.90  -5.23  +4.17
+  t7_white_line       76     76    {}                         0       0     -0.39  3.77  -6.35  +6.28
+  t8_orange_swirl     76     76    {}                         0       0     -0.17  1.36  -4.61  +2.65
+nearest-example distance of unseen marbles: median 0.08, 99 % 0.28, max 0.39 (main/t4_red_speckled_0033) -> foreign limit 1.5 x max = 0.59
+
+Stage 3 margins (leave-one-marble-out, diameter vs the type's d_ref; larger margins = safer)
+  type               diameter %: sd   min     max    | worst distance / limit | type errors
+  t1_clear_catseye           1.31  -2.39  +4.79  |   0.31 / 0.59        | 0
+  t2_blue_solid              1.37  -1.76  +6.74  |   0.28 / 0.59        | 0
+  t3_blue_speckled           1.88  -2.48  +4.60  |   0.16 / 0.59        | 0
+  t4_red_speckled            3.50  -5.28  +6.66  |   0.39 / 0.59        | 2
+  t5_teal_solid              1.58  -2.85  +3.39  |   0.16 / 0.59        | 0
+  t6_clear_orange            1.56  -4.38  +3.80  |   0.35 / 0.59        | 1
+  t7_white_line              2.64  -5.26  +4.25  |   0.13 / 0.59        | 0
+  t8_orange_swirl            1.38  -4.61  +3.02  |   0.27 / 0.59        | 0
+
+3. leave-one-type-out: the left-out type plays an unknown (foreign) object
+  t1_clear_catseye   rejected as foreign   0/73   otherwise taken for {'t3': 45, 't4': 16, 't7': 1, 't6': 11}
+  t2_blue_solid      rejected as foreign  41/75   otherwise taken for {'t3': 34}
+  t3_blue_speckled   rejected as foreign   0/73   otherwise taken for {'t1': 54, 't7': 6, 't2': 13}
+  t4_red_speckled    rejected as foreign   0/74   otherwise taken for {'t6': 63, 't1': 11}
+  t5_teal_solid      rejected as foreign  78/78   otherwise taken for {}
+  t6_clear_orange    rejected as foreign   0/72   otherwise taken for {'t4': 71, 't1': 1}
+  t7_white_line      rejected as foreign   2/76   otherwise taken for {'t3': 69, 't1': 5}
+  t8_orange_swirl    rejected as foreign  76/76   otherwise taken for {}
+  mean: 32 % of a never-seen marble type rejected
+
+4. final model (knn, k=3): all 597 drops, foreign limit 0.59 sigma, min circularity 0.939, min axis ratio 0.835
+  type               d_ref mm   allowed mm        px/mm
+  t1_clear_catseye    16.011   14.410-17.612   13.338
+  t2_blue_solid       16.456   14.810-18.101   13.950
+  t3_blue_speckled    15.833   14.250-17.417   13.792
+  t4_red_speckled     15.967   14.370-17.563   13.757
+  t5_teal_solid       15.811   14.230-17.392   14.079
+  t6_clear_orange     15.956   14.360-17.551   13.115
+  t7_white_line       16.311   14.680-17.942   13.557
+  t8_orange_swirl     15.644   14.080-17.209   14.270
