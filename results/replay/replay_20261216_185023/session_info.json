@@ -1,0 +1,292 @@
+{
+  "mode": "replay",
+  "started": "2026-12-16T18:50:23",
+  "settings_version": "2c40426fb7",
+  "decision_params": {
+    "BOUNCE_GAP_S": 0.6,
+    "BACK_UP_DX_PX": 40,
+    "CONF_MIN": 0.8,
+    "vision": {
+      "DIFF_THRESH": 30,
+      "SHIFT_DS": 2,
+      "MIN_SHIFT": 0.5,
+      "CLOSE_KERNEL": 15,
+      "EDGE_MARGIN": 2,
+      "MIN_OBJ_DIAM_PX": 60,
+      "MIN_SOLIDITY": 0.9,
+      "CROP_MARGIN": 1.25,
+      "CROP_OUT": 224
+    },
+    "classifier": "none"
+  },
+  "classifier": "none",
+  "model_version": "none",
+  "camera_settings": {
+    "camera": {
+      "pixel_format": "BayerRG8",
+      "width": 1000,
+      "height": 384,
+      "offset_x": 616,
+      "offset_y": 820,
+      "exposure_us": 50.0,
+      "gain_db": 12.0,
+      "gamma": 1.0,
+      "black_level": 0.0,
+      "balance_ratio": {
+        "Red": 1.0479,
+        "Green": 1.0,
+        "Blue": 0.9929
+      },
+      "reverse_x": false,
+      "reverse_y": false
+    },
+    "view": {
+      "rotate": 0
+    },
+    "detection": {
+      "subsample": 4,
+      "diff_thresh": 25,
+      "min_pixels": 640,
+      "bg_alpha": 0.05,
+      "pre_frames": 4,
+      "post_frames": 4,
+      "min_frames": 2,
+      "max_frames": 300
+    },
+    "capture": {
+      "labels": [
+        "t1_clear_catseye",
+        "t2_blue_solid",
+        "t3_blue_speckled",
+        "t4_red_speckled",
+        "t5_teal_solid",
+        "t6_clear_orange",
+        "t7_white_swirl",
+        "t8_orange_swirl"
+      ],
+      "out_dir": "../data/raw",
+      "save_mode": "bayer",
+      "png_compression": 1
+    },
+    "info": {
+      "model": "a2A2448-75ucPRO",
+      "serial": "40348543",
+      "resulting_fps": 310.4,
+      "saved_at": "2026-12-16T15:52:10"
+    }
+  },
+  "calibration": {
+    "created": "2026-12-16T18:44:38",
+    "method": "Standard marbles as calibration objects (caliper d_ref). Diameter = robust circle fit on the segmented outline (marble_vision), median over the whole-object frames of the first passage of a drop. px/mm per type = median train-split drop diameter / d_ref; global px/mm = median of the per-type values (used for foreign objects). Validated on val+test drops.",
+    "tolerance": 0.1,
+    "d_ref_mm": {
+      "t1_clear_catseye": 16.011,
+      "t2_blue_solid": 16.456,
+      "t3_blue_speckled": 15.833,
+      "t4_red_speckled": 15.967,
+      "t5_teal_solid": 15.811,
+      "t6_clear_orange": 15.956,
+      "t7_white_swirl": 16.311,
+      "t8_orange_swirl": 15.644
+    },
+    "allowed_range_mm": {
+      "t1_clear_catseye": [
+        14.41,
+        17.612
+      ],
+      "t2_blue_solid": [
+        14.81,
+        18.101
+      ],
+      "t3_blue_speckled": [
+        14.25,
+        17.417
+      ],
+      "t4_red_speckled": [
+        14.37,
+        17.563
+      ],
+      "t5_teal_solid": [
+        14.23,
+        17.392
+      ],
+      "t6_clear_orange": [
+        14.36,
+        17.551
+      ],
+      "t7_white_swirl": [
+        14.68,
+        17.942
+      ],
+      "t8_orange_swirl": [
+        14.08,
+        17.209
+      ]
+    },
+    "caliper_readings_mm": {
+      "t1_clear_catseye": [
+        16.0,
+        16.1,
+        16.1,
+        16.1,
+        15.9,
+        16.0,
+        15.9,
+        16.0,
+        16.0
+      ],
+      "t2_blue_solid": [
+        16.3,
+        16.5,
+        16.3,
+        16.6,
+        16.6,
+        16.6,
+        16.4,
+        16.5,
+        16.3
+      ],
+      "t3_blue_speckled": [
+        15.9,
+        15.8,
+        15.9,
+        15.9,
+        16.0,
+        16.3,
+        15.5,
+        15.6,
+        15.6
+      ],
+      "t4_red_speckled": [
+        16.3,
+        16.6,
+        15.6,
+        16.0,
+        16.1,
+        16.2,
+        15.7,
+        15.6,
+        15.6
+      ],
+      "t5_teal_solid": [
+        16.0,
+        16.0,
+        16.0,
+        15.6,
+        15.5,
+        15.6,
+        15.8,
+        15.9,
+        15.9
+      ],
+      "t6_clear_orange": [
+        16.1,
+        16.0,
+        16.2,
+        15.8,
+        15.9,
+        15.9,
+        16.0,
+        15.8,
+        15.9
+      ],
+      "t7_white_swirl": [
+        16.5,
+        16.5,
+        16.5,
+        16.4,
+        16.5,
+        16.4,
+        16.0,
+        16.0,
+        16.0
+      ],
+      "t8_orange_swirl": [
+        15.8,
+        15.7,
+        15.6,
+        15.5,
+        15.5,
+        15.4,
+        15.8,
+        15.7,
+        15.8
+      ]
+    },
+    "px_per_mm": {
+      "global": 13.342,
+      "per_type": {
+        "t1_clear_catseye": 13.2224,
+        "t2_blue_solid": 13.5753,
+        "t3_blue_speckled": 13.4519,
+        "t4_red_speckled": 13.174,
+        "t5_teal_solid": 13.4757,
+        "t6_clear_orange": 12.8541,
+        "t7_white_swirl": 13.2321,
+        "t8_orange_swirl": 13.5894
+      }
+    },
+    "scale_mode": "per_type",
+    "train_drops_per_type": {
+      "t1_clear_catseye": 58,
+      "t2_blue_solid": 68,
+      "t3_blue_speckled": 65,
+      "t4_red_speckled": 60,
+      "t5_teal_solid": 66,
+      "t6_clear_orange": 65,
+      "t7_white_swirl": 68,
+      "t8_orange_swirl": 53
+    },
+    "train_median_px": {
+      "t1_clear_catseye": 211.7,
+      "t2_blue_solid": 223.39,
+      "t3_blue_speckled": 212.99,
+      "t4_red_speckled": 210.35,
+      "t5_teal_solid": 213.07,
+      "t6_clear_orange": 205.09,
+      "t7_white_swirl": 215.83,
+      "t8_orange_swirl": 212.6
+    },
+    "validation": {
+      "per_type": {
+        "n_drops": 218,
+        "inside_tolerance": 218,
+        "mean_err_pct": 0.3,
+        "std_err_pct": 2.07,
+        "max_abs_err_pct": 6.96,
+        "max_abs_err_pct_per_type": {
+          "t1_clear_catseye": 4.25,
+          "t2_blue_solid": 4.41,
+          "t3_blue_speckled": 3.58,
+          "t4_red_speckled": 5.78,
+          "t5_teal_solid": 4.97,
+          "t6_clear_orange": 3.06,
+          "t7_white_swirl": 5.06,
+          "t8_orange_swirl": 6.96
+        }
+      },
+      "global": {
+        "n_drops": 218,
+        "inside_tolerance": 218,
+        "mean_err_pct": 0.12,
+        "std_err_pct": 2.71,
+        "max_abs_err_pct": 8.95,
+        "max_abs_err_pct_per_type": {
+          "t1_clear_catseye": 5.11,
+          "t2_blue_solid": 6.24,
+          "t3_blue_speckled": 4.43,
+          "t4_red_speckled": 5.12,
+          "t5_teal_solid": 6.02,
+          "t6_clear_orange": 5.67,
+          "t7_white_swirl": 4.2,
+          "t8_orange_swirl": 8.95
+        }
+      }
+    }
+  },
+  "replay": {
+    "split": "test",
+    "sessions": null,
+    "limit": null
+  }
+}

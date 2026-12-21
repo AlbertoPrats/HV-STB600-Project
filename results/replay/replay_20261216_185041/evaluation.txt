@@ -1,0 +1,25 @@
+Evaluation 2026-12-16T18:52:11
+items logged: 740
+
+ground truth          n type_err false_rej_size false_rej_foreign false_accept wrong_reason missed(op) dup(op) no_clf
+t1_clear_catseye     86        0              0                 0            0            0          0       0     86
+t2_blue_solid        98        0              0                 0            0            0          0       0     98
+t3_blue_speckled     94        0              0                 0            0            0          0       0     94
+t4_red_speckled      88        0              0                 0            0            0          0       0     88
+t5_teal_solid        97        0              0                 0            0            0          0       0     97
+t6_clear_orange      99        0              0                 0            0            0          0       0     99
+t7_white_swirl      100        0              0                 0            0            0          0       0    100
+t8_orange_swirl      78        0              0                 0            0            0          0       0     78
+TOTAL               740        0              0                 0            0            0          0       0    740
+
+type_err: standard marble given a wrong type; false_rej_*: in-tolerance marble rejected; false_accept: challenge/foreign item accepted; wrong_reason: rejected for the wrong reason; missed/dup: operator notes (M / D keys).
+
+REPLAY CHECK
+drops replayed: 738  (attached bounce/noise events: 145)
+results: 740   missed drops: 0   drops with duplicates: 2   unmapped results: 0
+ignored events: {'bounce_gap': 53, 'no_object': 76, 'moving_up': 1}
+  DUPLICATE x2  20261216_171323 e93 t3_blue_speckled
+  DUPLICATE x2  20261216_172422 e68 t6_clear_orange
+diameter error vs d_ref of the true type (global scale): mean -0.02 %, std 2.71 %, max |err| 17.40 %, inside ±10 %: 739/740
+diameter error vs d_ref of the true type (per_type scale): mean +0.17 %, std 2.05 %, max |err| 16.44 %, inside ±10 %: 739/740
+processing time per item: median 85 ms, max 804 ms

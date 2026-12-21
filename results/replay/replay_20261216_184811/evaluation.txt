@@ -1,0 +1,38 @@
+Evaluation 2026-12-16T18:48:30
+items logged: 94
+
+ground truth          n type_err false_rej_size false_rej_foreign false_accept wrong_reason missed(op) dup(op) no_clf
+t1_clear_catseye     13        0              0                 0            0            0          0       0     13
+t2_blue_solid         6        0              0                 0            0            0          0       0      6
+t3_blue_speckled     13        0              0                 0            0            0          0       0     13
+t4_red_speckled      12        0              0                 0            0            0          0       0     12
+t5_teal_solid        13        0              0                 0            0            0          0       0     13
+t6_clear_orange      14        0              0                 0            0            0          0       0     14
+t7_white_swirl       15        0              0                 0            0            0          0       0     15
+t8_orange_swirl       8        0              0                 0            0            0          0       0      8
+TOTAL                94        0              0                 0            0            0          0       0     94
+
+type_err: standard marble given a wrong type; false_rej_*: in-tolerance marble rejected; false_accept: challenge/foreign item accepted; wrong_reason: rejected for the wrong reason; missed/dup: operator notes (M / D keys).
+
+REPLAY CHECK
+drops replayed: 109  (attached bounce/noise events: 9)
+results: 94   missed drops: 15   drops with duplicates: 0   unmapped results: 0
+ignored events: {'bounce_gap': 10, 'no_object': 2}
+  MISSED  20261216_160829 e81 t2_blue_solid
+  MISSED  20261216_160829 e127 t2_blue_solid
+  MISSED  20261216_160829 e136 t2_blue_solid
+  MISSED  20261216_160829 e143 t2_blue_solid
+  MISSED  20261216_160829 e144 t2_blue_solid
+  MISSED  20261216_160829 e155 t2_blue_solid
+  MISSED  20261216_160829 e249 t4_red_speckled
+  MISSED  20261216_160829 e561 t8_orange_swirl
+  MISSED  20261216_160829 e576 t8_orange_swirl
+  MISSED  20261216_160829 e592 t8_orange_swirl
+  MISSED  20261216_160829 e600 t8_orange_swirl
+  MISSED  20261216_171323 e79 t2_blue_solid
+  MISSED  20261216_171323 e82 t2_blue_solid
+  MISSED  20261216_171323 e89 t3_blue_speckled
+  MISSED  20261216_172422 e16 t5_teal_solid
+diameter error vs d_ref of the true type (global scale): mean -0.17 %, std 2.60 %, max |err| 6.00 %, inside ±10 %: 94/94
+diameter error vs d_ref of the true type (per_type scale): mean +0.27 %, std 2.04 %, max |err| 5.30 %, inside ±10 %: 94/94
+processing time per item: median 86 ms, max 3216 ms

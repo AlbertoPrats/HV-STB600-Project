@@ -1,0 +1,11 @@
+Evaluation 2026-12-18T21:29:51
+items logged: 15   with ground truth: 0   without (not evaluated): 15
+
+ground truth          n type_err false_rej_size false_rej_foreign false_accept wrong_reason missed(op) dup(op) no_clf
+TOTAL                 0        0              0                 0            0            0          0       0      0
+
+WITHOUT GROUND TRUTH (15 items, not counted above; fill in ground_truth.csv and re-export to evaluate them):
+  decisions: ACCEPT 13, REJECT_FOREIGN 2
+  accepted as: t1_clear_catseye 2, t2_blue_solid 2, t3_blue_speckled 1, t4_red_speckled 1, t5_teal_solid 1, t6_clear_orange 3, t7_white_swirl 2, t8_orange_swirl 1
+
+type_err: standard marble given a wrong type; false_rej_*: in-tolerance marble rejected; false_accept: challenge/foreign item accepted; wrong_reason: rejected for the wrong reason; missed/dup: operator notes (M / D keys).

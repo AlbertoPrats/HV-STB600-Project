@@ -18,7 +18,7 @@ Pipeline (threads)
     Inspector (this file)              event -> whole-object frames (marble_vision)
                                        -> bounce / noise suppression -> crops ->
                                        classifier -> diameter (mm) -> decision -> log
-    main thread                        display (~25 Hz) and keys
+    main thread                        display (~25 Hz) and the arm key
 
 Decision rules
     no whole object in any frame          -> ignored (rig shake, noise)
@@ -29,32 +29,33 @@ Decision rules
     (checked on all 883 recorded events: 0 errors; real drops fall at
     97-136 px/frame, came >= 0.68 s after the previous event; slow bounces
     came up to 1.22 s after it. Drop items >= 2 s apart in the demo.)
-    classifier: far from every known type
-    or low confidence (cnn.py)            -> REJECT_FOREIGN
+    classifier: far from every known type (CNN check), colour not
+    matching the predicted type (colour check) or low confidence
+    (cnn.py)                              -> REJECT_FOREIGN
     diameter outside 0.9..1.1 x d_ref of
     the predicted type                    -> REJECT_SIZE
     otherwise                             -> ACCEPT
     (without a classifier: type unknown   -> NO_CLASSIFIER, diameter still measured)
 
-Keys (live)
+Operator input (live): only arming.
     Space       arm / disarm (arming also takes a fresh empty-pipe background)
-    1..8        ground truth for the next drops: marble type t1..t8
-    9 / 0       ground truth: challenge (oversize) marble / foreign object
-    M           operator: a drop was MISSED (logs a MISSED record)
-    D           operator: last result is a DUPLICATE (logged as a note)
-    E           export the log + evaluation now (also done on quit)
-    Q / Esc     quit: press twice within 3 s (the demo must not be restarted)
+    Q Q         end the session after the demo (twice within 3 s), not used during it
+The screen shows, for every item: marble type, measured diameter against
+the allowed range (d_ref +/- 10 %) with the tolerance verdict, the foreign
+score against its threshold, and ACCEPTED / REJECTED.
 
-The ground-truth label is only written to the log (ground_truth.csv); it is
-never given to the classifier or the decision rules.
+Ground truth is never given to the classifier or the decision rules. In live
+mode ground_truth.csv lists every trial ID with an empty label, to be filled
+in from the demo's trial list afterwards (then re-export: see export_log());
+in replay mode it holds the recorded labels.
 
 Output: data/inspection_logs/<live|replay>_<YYYYmmdd_HHMMSS>/
     inspection_log.csv          one row per item (no ground truth)
     ground_truth.csv            trial_id -> ground-truth label
-    inspection_log_export.csv   both merged (the deliverable), written on export
-    evaluation.txt              error counts per type of error, written on export
+    inspection_log_export.csv   both merged (the deliverable), re-written after every item
+    evaluation.txt              error counts per type of error, re-written after every item
     suppressed.csv              ignored events (bounce / noise) with the reason
-    operator_notes.csv          missed / duplicate notes from the operator
+    operator_notes.csv          (kept for the evaluation format; no keys write it any more)
     session_info.json           settings, calibration, classifier, thresholds
     items/<trial_id>/           evidence.png (+ raw frames in live mode)
 
@@ -99,14 +100,14 @@ PANEL_W = 1000
 
 CALIBRATION = HERE / "calibration.json"
 LOG_ROOT = ROOT / "data/inspection_logs"
-GT_KEYS = "1234567890"
-EXTRA_GT = ["challenge", "foreign"]           # ground truth for keys 9 and 0
+EXTRA_GT = ["challenge", "foreign"]           # ground-truth labels of non-standard items
 
 DECISION_COLOURS = {"ACCEPT": (60, 200, 60), "REJECT_SIZE": (0, 140, 255),
                     "REJECT_FOREIGN": (60, 60, 255), "NO_CLASSIFIER": (200, 200, 200),
                     "ERROR": (255, 0, 255), "MISSED": (255, 0, 255)}
 
-LOG_FIELDS = ["trial_id", "timestamp", "predicted_type", "confidence", "foreign_score", "diameter_mm",
+LOG_FIELDS = ["trial_id", "timestamp", "predicted_type", "confidence", "foreign_score",
+              "foreign_threshold", "colour_distance", "colour_threshold", "diameter_mm", "nominal_mm", "allowed_min_mm", "allowed_max_mm",
               "diameter_px", "size_result", "foreign_result", "decision",
               "processing_ms", "latency_ms", "n_frames_used", "partial_view",
               "model_version", "settings_version", "image_ref", "note"]
@@ -142,23 +143,32 @@ def decide(cls, diam_px, calib):
     rejected as foreign whatever its size; its diameter uses the global scale.
     """
     scale = calib["px_per_mm"]
-    out = dict(predicted_type="unknown", confidence="", foreign_score="", foreign_result="n/a",
-               size_result="n/a", diameter_mm=round(diam_px / scale["global"], 2), note="")
+    out = dict(predicted_type="unknown", confidence="", foreign_score="", foreign_threshold="",
+               colour_distance="", colour_threshold="",
+               foreign_result="n/a", size_result="n/a", nominal_mm="", allowed_min_mm="",
+               allowed_max_mm="", diameter_mm=round(diam_px / scale["global"], 2), note="")
     if cls is None:
         out["decision"] = "NO_CLASSIFIER"
         return out
     t = cls["type"]
+    lo, hi = calib["allowed_range_mm"][t]
+    # foreign_score: CNN detectors' score / own threshold (max of them), foreign above
+    # foreign_threshold; colour_distance: colour vs the predicted type, foreign above
+    # colour_threshold (cnn.py). Either check failing -> foreign.
     out.update(predicted_type=t, confidence=round(cls["confidence"], 4),
-               foreign_score=round(cls["ood_score"], 2))
+               foreign_score=round(cls["ood_score"], 2),
+               foreign_threshold=round(cls.get("foreign_rel_threshold", 1.0), 2),
+               colour_distance="" if cls.get("colour_distance") is None else round(cls["colour_distance"], 3),
+               colour_threshold="" if cls.get("colour_threshold") is None else round(cls["colour_threshold"], 3),
+               nominal_mm=round(calib["d_ref_mm"][t], 2), allowed_min_mm=round(lo, 2),
+               allowed_max_mm=round(hi, 2))
     if cls["foreign"]:
-        lo, hi = calib["allowed_range_mm"][t]
         mm = out["diameter_mm"]
         out.update(foreign_result="foreign", decision="REJECT_FOREIGN", note=cls["reason"],
                    size_result="in_tolerance" if lo <= mm <= hi else ("undersize" if mm < lo else "oversize"))
         return out
     px_per_mm = scale["per_type"][t] if calib.get("scale_mode") == "per_type" else scale["global"]
     mm = diam_px / px_per_mm
-    lo, hi = calib["allowed_range_mm"][t]
     size = "in_tolerance" if lo <= mm <= hi else ("undersize" if mm < lo else "oversize")
     out.update(foreign_result="known_type", diameter_mm=round(mm, 2), size_result=size,
                decision="ACCEPT" if size == "in_tolerance" else "REJECT_SIZE")
@@ -176,8 +186,9 @@ def settings_version(cam_settings_path, calib_path, classifier):
                       "DIFF_THRESH", "SHIFT_DS", "MIN_SHIFT", "CLOSE_KERNEL", "EDGE_MARGIN",
                       "MIN_OBJ_DIAM_PX", "MIN_SOLIDITY", "CROP_MARGIN", "CROP_OUT")},
                   classifier=classifier.version,
-                  classifier_thresholds={k: getattr(classifier, k) for k in ("ood_threshold", "conf_min")
-                                         if hasattr(classifier, k)})
+                  classifier_thresholds={k: getattr(classifier, k) for k in (
+                      "ood_threshold", "conf_min", "foreign_rel_threshold") if hasattr(classifier, k)},
+                  colour_thresholds=(classifier.colour or {}).get("thresholds") if hasattr(classifier, "colour") else None)
     h.update(json.dumps(params, sort_keys=True).encode())
     return h.hexdigest()[:10], params
 
@@ -267,12 +278,15 @@ class InspectionLog:
 def evaluate(items, gt, notes):
     """Error counts, each error type separately (brief: stage 1 + stage 2)."""
     by_gt = collections.defaultdict(list)
+    no_gt = []                       # live mode: labels are filled in after the demo
     for r in items:
-        by_gt[gt.get(r["trial_id"], "")].append(r)
+        label = gt.get(r["trial_id"], "").strip()
+        (by_gt[label] if label else no_gt).append(r)
     missed = collections.Counter(n["gt_label"] for n in notes if n["note"] == "MISSED")
     dup = collections.Counter(n["gt_label"] for n in notes if n["note"] == "DUPLICATE")
     lines = [f"Evaluation {dt.datetime.now().isoformat(timespec='seconds')}",
-             f"items logged: {len(items)}", ""]
+             f"items logged: {len(items)}   with ground truth: {len(items) - len(no_gt)}   "
+             f"without (not evaluated): {len(no_gt)}", ""]
     hdr = (f"{'ground truth':18} {'n':>4} {'type_err':>8} {'false_rej_size':>14} "
            f"{'false_rej_foreign':>17} {'false_accept':>12} {'wrong_reason':>12} "
            f"{'missed(op)':>10} {'dup(op)':>7} {'no_clf':>6}")
@@ -303,12 +317,19 @@ def evaluate(items, gt, notes):
                     c["false_rej_foreign"] += 1
         c["missed"], c["dup"] = missed[label], dup[label]
         tot.update(c)
-        lines.append(f"{label:18} {c['n']:4} {c['type_err']:8} {c['false_rej_size']:14} "
+        lines.append(f"{label[:18]:18} {c['n']:4} {c['type_err']:8} {c['false_rej_size']:14} "
                      f"{c['false_rej_foreign']:17} {c['false_accept']:12} {c['wrong_reason']:12} "
                      f"{c['missed']:10} {c['dup']:7} {c['no_clf']:6}")
     lines.append(f"{'TOTAL':18} {tot['n']:4} {tot['type_err']:8} {tot['false_rej_size']:14} "
                  f"{tot['false_rej_foreign']:17} {tot['false_accept']:12} {tot['wrong_reason']:12} "
                  f"{tot['missed']:10} {tot['dup']:7} {tot['no_clf']:6}")
+    if no_gt:
+        dec = collections.Counter(r["decision"] for r in no_gt)
+        typ = collections.Counter(r["predicted_type"] for r in no_gt if r["decision"] == "ACCEPT")
+        lines += ["", f"WITHOUT GROUND TRUTH ({len(no_gt)} items, not counted above; fill in "
+                      "ground_truth.csv and re-export to evaluate them):",
+                  "  decisions: " + ", ".join(f"{k} {v}" for k, v in sorted(dec.items())),
+                  "  accepted as: " + ", ".join(f"{k} {v}" for k, v in sorted(typ.items()))]
     lines += ["", "type_err: standard marble given a wrong type; false_rej_*: in-tolerance marble "
               "rejected; false_accept: challenge/foreign item accepted; wrong_reason: rejected "
               "for the wrong reason; missed/dup: operator notes (M / D keys)."]
@@ -333,6 +354,10 @@ class Inspector(threading.Thread):
         self.n_suppressed = collections.Counter()
         self.recent = collections.deque(maxlen=8)
         self.last = None              # (row, crops) of the newest item, for the display
+        # the display (main thread) reads these while this thread updates them:
+        # every update and every read goes through this lock (an unlocked read
+        # crashed the first live dry run: "deque mutated during iteration")
+        self.ui_lock = threading.Lock()
         self.items = []               # (row, first_frame_id, gt) for replay evaluation
         self.gt_counts = collections.Counter()
         self.bg_time = None
@@ -356,21 +381,30 @@ class Inspector(threading.Thread):
             finally:
                 self.q.task_done()
 
+    def snapshot(self):
+        """Consistent copy of the display state, safe to use from another thread."""
+        with self.ui_lock:
+            return dict(recent=list(self.recent), last=self.last, n_items=self.n_items,
+                        suppressed=dict(self.n_suppressed), gt_counts=dict(self.gt_counts))
+
     def _suppress(self, ev, reason, gap=None, dx=None, n_obs=0):
-        self.n_suppressed[reason] += 1
+        with self.ui_lock:
+            self.n_suppressed[reason] += 1
         self.log.write("suppressed.csv", {
             "timestamp": ev["wall_time"].isoformat(timespec="milliseconds"), "reason": reason,
             "gap_s": "" if gap is None else round(gap, 3), "vx_px_per_frame": "" if dx is None else round(dx, 1),
             "n_obs": n_obs, "gt_label": ev.get("label", ""), "first_frame_id": ev["frames"][0][1]})
 
     def _record_error(self, ev, err):
-        self.n_items += 1
+        with self.ui_lock:
+            self.n_items += 1
         row = {k: "" for k in LOG_FIELDS}
         row.update(trial_id=f"T{self.n_items:04d}", decision="ERROR",
                    timestamp=ev["wall_time"].isoformat(timespec="milliseconds"),
                    model_version=self.clf.version, settings_version=self.sv, note=repr(err)[:200])
         self.log.add_item(row, ev.get("label", ""))
-        self.recent.appendleft(row)
+        with self.ui_lock:
+            self.recent.appendleft(row)
 
     def inspect(self, ev):
         t0 = time.perf_counter()
@@ -408,8 +442,9 @@ class Inspector(threading.Thread):
         res = decide(cls, diam_px, self.calib)
         proc_ms = (time.perf_counter() - t0) * 1000
 
-        self.n_items += 1
-        trial = f"T{self.n_items:04d}"
+        with self.ui_lock:
+            self.n_items += 1
+            trial = f"T{self.n_items:04d}"
         row = dict(trial_id=trial, timestamp=ev["wall_time"].isoformat(timespec="milliseconds"),
                    diameter_px=round(diam_px, 1), processing_ms=round(proc_ms, 1),
                    latency_ms=round((time.perf_counter() - ev["t_done"]) * 1000, 1)
@@ -424,10 +459,16 @@ class Inspector(threading.Thread):
             row["note"] = "; ".join(x for x in ("truncated event", row["note"]) if x)
         evidence = make_evidence(row, crops)
         self.log.add_item(row, gt_label, None if self.replay else raws, evidence)
+        if not self.replay:                    # the deliverable is always up to date
+            try:
+                self.log.export()
+            except Exception:
+                traceback.print_exc()
         self.items.append((row, frames[0][1], gt_label))
-        self.gt_counts[gt_label] += 1
-        self.recent.appendleft(row)
-        self.last = (row, crops)
+        with self.ui_lock:
+            self.gt_counts[gt_label] += 1
+            self.recent.appendleft(row)
+            self.last = (row, crops)
         print(f"{trial} {res['predicted_type']:18} {res['diameter_mm']:6.2f} mm "
               f"{res['decision']:15} {proc_ms:6.1f} ms", flush=True)
 
@@ -437,10 +478,12 @@ def make_evidence(row, crops, size=128):
     """Crops of the item side by side + a text line: saved with every item."""
     tiles = [cv2.resize(c, (size, size)) for c in crops[:6]]
     strip = np.hstack(tiles) if tiles else np.zeros((size, size, 3), np.uint8)
-    bar = np.full((52, max(strip.shape[1], 720), 3), 25, np.uint8)
+    bar = np.full((52, max(strip.shape[1], 1000), 3), 25, np.uint8)
     col = DECISION_COLOURS.get(row["decision"], (255, 255, 255))
-    cv2.putText(bar, f"{row['trial_id']}  {row['predicted_type']}  {row['confidence']}  "
-                f"{row['diameter_mm']} mm  {row['size_result']}", (8, 20),
+    cv2.putText(bar, f"{row['trial_id']}  {row['predicted_type']}  conf {row['confidence']}  "
+                f"{row['diameter_mm']} mm (allowed {row['allowed_min_mm']}-{row['allowed_max_mm']})  "
+                f"{row['size_result']}  CNN {row['foreign_score']}/{row['foreign_threshold']}  "
+                f"colour {row['colour_distance']}/{row['colour_threshold']}", (8, 20),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (235, 235, 235), 1, cv2.LINE_AA)
     cv2.putText(bar, row["decision"], (8, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2, cv2.LINE_AA)
     out = np.zeros((size + bar.shape[0], bar.shape[1], 3), np.uint8)
@@ -453,8 +496,64 @@ def text(img, s, org, scale=0.55, col=(235, 235, 235), th=1):
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, col, th, cv2.LINE_AA)
 
 
-def render(grabber, insp, gt_labels, status_msg, camera_ok=True):
-    """The demo screen: live view, last result (big), recent results, status."""
+def nice_type(label):
+    """'t3_blue_speckled' -> 'T3  Blue speckled'."""
+    if not label or label == "unknown":
+        return "unknown"
+    num, _, name = label.partition("_")
+    return f"{num.upper()}  {name.replace('_', ' ').capitalize()}"
+
+
+GREEN, ORANGE, RED, GREY, WHITE = (60, 200, 60), (0, 150, 255), (60, 60, 255), (160, 160, 160), (235, 235, 235)
+
+
+def verdict(row):
+    """Texts + colours of one result for the screen."""
+    dec = row["decision"]
+    foreign = row["foreign_result"] == "foreign"
+    v = {}
+    v["type"] = (f"FOREIGN OBJECT  (nearest: {nice_type(row['predicted_type'])})" if foreign
+                 else nice_type(row["predicted_type"]))
+    v["conf"] = f"confidence {100 * float(row['confidence']):.1f} %" if row["confidence"] != "" else ""
+    if row["allowed_min_mm"] != "":
+        v["range"] = (("nearest type " if foreign else "") +
+                      f"allowed {row['allowed_min_mm']:.2f} - {row['allowed_max_mm']:.2f} mm  "
+                      f"({row['nominal_mm']:.2f} mm +/- 10 %)")
+    else:
+        v["range"] = "allowed range: n/a (no type)"
+    size = row["size_result"]
+    if foreign:
+        v["tol"] = ("not judged: foreign object", GREY)
+    elif size == "in_tolerance":
+        v["tol"] = ("WITHIN TOLERANCE", GREEN)
+    elif size in ("oversize", "undersize"):
+        v["tol"] = (f"OUT OF TOLERANCE ({size})", ORANGE)
+    else:
+        v["tol"] = ("tolerance: n/a", GREY)
+    if row["foreign_score"] != "":
+        fs, ft = float(row["foreign_score"]), float(row["foreign_threshold"])
+        bad = fs > ft
+        v["foreign"] = (f"CNN check:     score {fs:.2f}   threshold {ft:.2f}  -> "
+                        + ("FOREIGN" if bad else "known marble type"), RED if bad else GREEN)
+    else:
+        v["foreign"] = ("CNN check: n/a (no classifier)", GREY)
+    if row.get("colour_distance", "") != "":
+        cd, ct = float(row["colour_distance"]), float(row["colour_threshold"])
+        bad = cd > ct
+        v["colour"] = (f"colour check: distance {cd:.2f}   threshold {ct:.2f}  -> "
+                       + ("colour does NOT match the type" if bad else "colour matches"), RED if bad else GREEN)
+    else:
+        v["colour"] = ("colour check: n/a", GREY)
+    v["decision"] = {"ACCEPT": ("ACCEPTED", GREEN),
+                     "REJECT_SIZE": ("REJECTED - out of tolerance", ORANGE),
+                     "REJECT_FOREIGN": ("REJECTED - foreign object", RED),
+                     "NO_CLASSIFIER": ("NO DECISION (no classifier)", GREY),
+                     "ERROR": ("ERROR - see log", (255, 0, 255))}.get(dec, (dec, WHITE))
+    return v
+
+
+def render(grabber, insp, status_msg, camera_ok=True):
+    """The demo screen: live view, status, last result (large), recent results."""
     parts = []
     if grabber.latest is not None:
         raw, count, active = grabber.latest
@@ -465,51 +564,69 @@ def render(grabber, insp, gt_labels, status_msg, camera_ok=True):
             cv2.rectangle(img, (0, 0), (img.shape[1] - 1, img.shape[0] - 1), (0, 0, 255), 3)
         parts.append(img)
 
-    top = np.full((70, PANEL_W, 3), 30, np.uint8)
-    armed = ("ARMED", (60, 60, 255)) if grabber.armed else ("DISARMED - press SPACE", (160, 160, 160))
-    text(top, armed[0], (10, 30), 0.9, armed[1], 2)
-    text(top, f"ground truth: {grabber.label}", (430, 30), 0.8, (0, 220, 255), 2)
-    sup = sum(insp.n_suppressed.values())
-    text(top, f"items {insp.n_items}   with this GT {insp.gt_counts[grabber.label]}   "
-              f"ignored {sup} ({dict(insp.n_suppressed)})   fps {grabber.fps:.0f}   "
-              f"lost frames {grabber.dropped}", (10, 58), 0.45, (200, 200, 200))
+    snap = insp.snapshot()
+    top = np.full((44, PANEL_W, 3), 30, np.uint8)
+    if grabber.armed:
+        text(top, "ARMED", (10, 30), 0.9, RED, 2)
+    else:
+        text(top, "DISARMED - press SPACE with the pipe empty", (10, 30), 0.8, GREY, 2)
+    sup = sum(snap["suppressed"].values())
+    text(top, f"items {snap['n_items']}   ignored (bounce/shake) {sup}   fps {grabber.fps:.0f}   "
+              f"lost frames {grabber.dropped}", (560, 28), 0.45, (200, 200, 200))
     if not camera_ok:
-        text(top, "CAMERA STOPPED", (760, 58), 0.6, (0, 0, 255), 2)
+        text(top, "CAMERA STOPPED", (560, 28), 0.6, RED, 2)
     parts.append(top)
 
-    res = np.full((150, PANEL_W, 3), 15, np.uint8)
-    if insp.last is not None:
-        row, crops = insp.last
+    res = np.full((258, PANEL_W, 3), 15, np.uint8)
+    if snap["last"] is not None:
+        row, crops = snap["last"]
+        v = verdict(row)
         x = 10
-        for c in crops[:4]:
-            res[11:139, x:x + 128] = cv2.resize(c, (128, 128))
-            x += 134
-        col = DECISION_COLOURS.get(row["decision"], (255, 255, 255))
-        text(res, f"{row['trial_id']}  {row['predicted_type']}  {row['confidence']}",
-             (560, 40), 0.7, (235, 235, 235), 2)
-        text(res, f"{row['diameter_mm']} mm   {row['size_result']}", (560, 78), 0.7, (235, 235, 235), 2)
-        text(res, row["decision"], (560, 128), 1.3, col, 3)
+        for c in crops[:2]:                       # two views of the item
+            res[12:212, x:x + 200] = cv2.resize(c, (200, 200))
+            x += 206
+        x0 = 440
+        text(res, f"{row['trial_id']}   {row['timestamp'][11:19]}", (x0, 24), 0.5, GREY)
+        text(res, v["type"], (x0, 58), 0.85 if len(v["type"]) < 30 else 0.6, WHITE, 2)
+        text(res, v["conf"], (x0 + 360, 24), 0.5, GREY)
+        text(res, f"diameter {float(row['diameter_mm']):.2f} mm", (x0, 92), 0.7, WHITE, 2)
+        text(res, v["range"], (x0, 116), 0.5, (200, 200, 200))
+        text(res, v["tol"][0], (x0, 146), 0.7, v["tol"][1], 2)
+        text(res, v["foreign"][0], (x0, 172), 0.5, v["foreign"][1])
+        text(res, v["colour"][0], (x0, 194), 0.5, v["colour"][1])
+        text(res, v["decision"][0], (x0, 242), 1.1 if len(v["decision"][0]) < 20 else 0.9,
+             v["decision"][1], 3)
     else:
-        text(res, "waiting for the first item...", (20, 80), 0.8, (160, 160, 160), 2)
+        text(res, "waiting for the first item...", (20, 120), 0.8, GREY, 2)
     parts.append(res)
 
-    tab = np.full((26 + 22 * 8, PANEL_W, 3), 30, np.uint8)
-    text(tab, "trial  type                 conf     mm      size           decision        ms",
-         (10, 20), 0.5, (160, 160, 160))
-    for i, r in enumerate(insp.recent):
-        col = DECISION_COLOURS.get(r["decision"], (235, 235, 235))
-        text(tab, f"{r['trial_id']}  {str(r['predicted_type'])[:18]:18} {str(r['confidence'])[:6]:6} "
-                  f"{str(r['diameter_mm']):6}  {str(r['size_result'])[:13]:13}  {r['decision']:15} "
-                  f"{r['processing_ms']}", (10, 44 + 22 * i), 0.5, col)
+    tab = np.full((28 + 22 * 8, PANEL_W, 3), 30, np.uint8)
+    cols = [("trial", 10), ("time", 68), ("type", 140), ("diameter", 310), ("allowed range", 392),
+            ("tolerance", 505), ("CNN/thr", 605), ("colour/thr", 690), ("decision", 790)]
+    for name, x in cols:
+        text(tab, name, (x, 20), 0.45, GREY)
+    for i, r in enumerate(snap["recent"]):
+        v = verdict(r)
+        foreign = r["foreign_result"] == "foreign"
+        cells = [r["trial_id"], r["timestamp"][11:19],
+                 "FOREIGN" if foreign else nice_type(r["predicted_type"]),
+                 f"{float(r['diameter_mm']):.2f} mm" if r["diameter_mm"] != "" else "-",
+                 f"{r['allowed_min_mm']:.2f} - {r['allowed_max_mm']:.2f}"
+                 if r["allowed_min_mm"] != "" and not foreign else "-",
+                 "-" if foreign else {"in_tolerance": "within", "oversize": "OUT (over)",
+                                      "undersize": "OUT (under)"}.get(r["size_result"], "-"),
+                 f"{float(r['foreign_score']):.2f} / {float(r['foreign_threshold']):.2f}"
+                 if r["foreign_score"] != "" else "n/a",
+                 f"{float(r['colour_distance']):.2f} / {float(r['colour_threshold']):.2f}"
+                 if r.get("colour_distance", "") != "" else "n/a",
+                 v["decision"][0]]
+        for (name, x), cell in zip(cols, cells):
+            text(tab, cell, (x, 44 + 22 * i), 0.45, v["decision"][1])
     parts.append(tab)
 
-    help_ = np.full((48, PANEL_W, 3), 30, np.uint8)
-    keys = "  ".join(f"{k}:{l.split('_')[0]}" for k, l in zip(GT_KEYS, gt_labels))
-    text(help_, f"GT keys {keys}   SPACE arm   M missed   D duplicate   E export   Q quit (x2)",
-         (10, 20), 0.45, (160, 160, 160))
-    if status_msg:
-        text(help_, status_msg, (10, 42), 0.5, (0, 220, 255))
-    parts.append(help_)
+    foot = np.full((30, PANEL_W, 3), 30, np.uint8)
+    text(foot, status_msg or "SPACE arm / disarm", (10, 20), 0.5, (0, 220, 255) if status_msg else GREY)
+    parts.append(foot)
     return np.vstack(parts)
 
 
@@ -704,7 +821,6 @@ def main():
     clf = load_classifier(args.classifier)
     sv, params = settings_version(args.settings, CALIBRATION, clf)
     types = list(calib["d_ref_mm"])
-    gt_labels = types + EXTRA_GT
     mode = "replay" if args.replay else "live"
     out_dir = LOG_ROOT / f"{mode}_{dt.datetime.now().strftime('%Y%m%d_%H%M%S')}"
     info = dict(mode=mode, started=dt.datetime.now().isoformat(timespec="seconds"),
@@ -731,7 +847,7 @@ def main():
               f"{cam.ResultingFrameRate.Value:.0f} fps, settings {sv}, model {clf.version} -> {out_dir}")
 
     grabber = Grabber(cam, s, q, keep_long_events=True)
-    grabber.label = gt_labels[0]
+    grabber.label = ""                         # live: no ground truth input (filled in afterwards)
     if args.replay:
         cam.grabber = grabber
         grabber.armed = True
@@ -754,7 +870,10 @@ def main():
                         cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
                 except cv2.error:
                     cv2.namedWindow(win, cv2.WINDOW_AUTOSIZE)
-                cv2.imshow(win, render(grabber, insp, gt_labels, status, grabber.is_alive()))
+                try:
+                    cv2.imshow(win, render(grabber, insp, status, grabber.is_alive()))
+                except Exception:              # a display problem must never stop the demo
+                    traceback.print_exc()
                 k = cv2.waitKey(max(1, int(1000 / PREVIEW_HZ - (time.time() - t) * 1000))) & 0xFF
             else:
                 time.sleep(0.05)
@@ -765,28 +884,13 @@ def main():
                 if time.time() - quit_t < QUIT_CONFIRM_S:
                     break
                 quit_t = time.time()
-                status = "Press Q again within 3 s to QUIT (the demo cannot be restarted)"
+                status = "Press Q again within 3 s to END the session (the demo cannot be restarted)"
             elif k == ord(" "):
                 grabber.armed = not grabber.armed
                 if grabber.armed:
                     grabber.bg_request = True
                     last_bg_req = time.time()
                 status = "armed: background taken" if grabber.armed else "disarmed"
-            elif chr(k) in GT_KEYS:
-                grabber.label = gt_labels[GT_KEYS.index(chr(k))]
-                status = f"ground truth -> {grabber.label}"
-            elif k in (ord("m"), ord("M")):
-                log.write("operator_notes.csv", {"timestamp": dt.datetime.now().isoformat(timespec="seconds"),
-                                                 "note": "MISSED", "trial_id": "", "gt_label": grabber.label})
-                status = f"logged a MISSED drop ({grabber.label})"
-            elif k in (ord("d"), ord("D")) and insp.recent:
-                last = insp.recent[0]["trial_id"]
-                log.write("operator_notes.csv", {"timestamp": dt.datetime.now().isoformat(timespec="seconds"),
-                                                 "note": "DUPLICATE", "trial_id": last, "gt_label": grabber.label})
-                status = f"{last} noted as DUPLICATE"
-            elif k in (ord("e"), ord("E")):
-                log.export()
-                status = f"exported to {out_dir.name}"
             # fresh background now and then while armed and idle (slow light drift)
             if (not args.replay and grabber.armed and time.time() - last_bg_req > BG_REFRESH_S
                     and grabber.latest is not None and not grabber.latest[2]):

@@ -1,0 +1,10 @@
+Evaluation 2026-12-18T20:45:42
+items logged: 3   with ground truth: 3   without (not evaluated): 0
+
+ground truth          n type_err false_rej_size false_rej_foreign false_accept wrong_reason missed(op) dup(op) no_clf
+t1_clear_catseye      1        0              0                 0            0            0          0       0      0
+t2_blue_solid         1        0              0                 0            0            0          0       0      0
+t3_blue_speckled      1        0              0                 0            0            0          0       0      0
+TOTAL                 3        0              0                 0            0            0          0       0      0
+
+type_err: standard marble given a wrong type; false_rej_*: in-tolerance marble rejected; false_accept: challenge/foreign item accepted; wrong_reason: rejected for the wrong reason; missed/dup: operator notes (M / D keys).

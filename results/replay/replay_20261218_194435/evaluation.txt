@@ -1,0 +1,17 @@
+Evaluation 2026-12-18T19:44:41
+items logged: 15
+
+ground truth          n type_err false_rej_size false_rej_foreign false_accept wrong_reason missed(op) dup(op) no_clf
+t1_clear_catseye      6        0              0                 0            0            0          0       0      0
+t2_blue_solid         9        0              0                 0            0            0          0       0      0
+TOTAL                15        0              0                 0            0            0          0       0      0
+
+type_err: standard marble given a wrong type; false_rej_*: in-tolerance marble rejected; false_accept: challenge/foreign item accepted; wrong_reason: rejected for the wrong reason; missed/dup: operator notes (M / D keys).
+
+REPLAY CHECK
+drops replayed: 15  (attached bounce/noise events: 11)
+results: 15   missed drops: 0   drops with duplicates: 0   unmapped results: 0
+ignored events: {'bounce_gap': 6, 'no_object': 2}
+diameter error vs d_ref of the true type (global scale): mean +0.59 %, std 2.76 %, max |err| 6.24 %, inside ±10 %: 15/15
+diameter error vs d_ref of the true type (per_type scale): mean -0.11 %, std 2.39 %, max |err| 4.39 %, inside ±10 %: 15/15
+processing time per item: median 285 ms, max 483 ms

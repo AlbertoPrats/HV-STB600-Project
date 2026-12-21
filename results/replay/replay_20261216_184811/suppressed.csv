@@ -1,0 +1,13 @@
+timestamp,reason,gap_s,dx_px,n_obs,gt_label,first_frame_id
+2026-12-16T18:48:12.049,bounce_gap,0.071,-668.5,6,t2_blue_solid,579
+2026-12-16T18:48:12.465,bounce_gap,0.048,-669.9,6,t2_blue_solid,1032
+2026-12-16T18:48:12.818,bounce_gap,0.529,-673.9,6,t3_blue_speckled,1363
+2026-12-16T18:48:12.977,bounce_gap,0.071,-675.6,6,t4_red_speckled,1529
+2026-12-16T18:48:14.648,bounce_gap,0.084,0.0,1,t7_white_swirl,3242
+2026-12-16T18:48:14.709,bounce_gap,0.277,-37.7,3,t7_white_swirl,3281
+2026-12-16T18:48:14.915,no_object,,,0,t7_white_swirl,3429
+2026-12-16T18:48:16.077,no_object,,,0,t8_orange_swirl,4549
+2026-12-16T18:48:16.600,bounce_gap,0.071,-676.7,6,t3_blue_speckled,5103
+2026-12-16T18:48:16.977,bounce_gap,0.068,0.0,4,t3_blue_speckled,5471
+2026-12-16T18:48:17.034,bounce_gap,0.267,-141.2,8,t3_blue_speckled,5509
+2026-12-16T18:48:17.495,bounce_gap,0.071,-673.2,6,t5_teal_solid,5929

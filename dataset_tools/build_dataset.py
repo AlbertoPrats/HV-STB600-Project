@@ -8,7 +8,7 @@ object: type comes from the CNN, size from the measured diameter.
 
 Input (read only): data/raw/  (flags.csv, per-event Bayer PNG frames + meta.json,
                                empty-pipe backgrounds)
-                   data/dataset_v1/splits.csv  (v1 split, reused)
+                   data/dataset/splits_v1.csv  (v1 split, reused; copy of the old data/dataset_v1/splits.csv)
 Output:            data/dataset/
     {train,val,test}/<label>/<session>_e<NNNNN>_f<NNN>.png   224x224 BGR crop
     manifest.csv       one row per crop (split, label, source frame, circle fit)
@@ -49,7 +49,7 @@ import marble_vision as mv  # noqa: E402
 
 RAW = ROOT / "data/raw"
 OUT = ROOT / "data/dataset"
-V1_SPLITS = ROOT / "data/dataset_v1/splits.csv"
+V1_SPLITS = ROOT / "data/dataset/splits_v1.csv"    # v1 split (copy of the deleted data/dataset_v1/splits.csv)
 FRACTIONS = {"train": 0.70, "val": 0.15, "test": 0.15}
 SEED = 42
 DROP_CATEGORIES = ("clean", "shake_tail")

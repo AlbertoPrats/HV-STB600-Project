@@ -9,4 +9,3 @@ data_backup/
 data_backup_SHA256SUMS.txt
 inspection/models/keras_home/
 inspection/models/embeddings_cache.npz
-inspection/models/ood_stats.npz

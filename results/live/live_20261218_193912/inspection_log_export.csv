@@ -1,0 +1,4 @@
+trial_id,timestamp,gt_label,predicted_type,confidence,foreign_score,foreign_threshold,colour_distance,colour_threshold,diameter_mm,nominal_mm,allowed_min_mm,allowed_max_mm,diameter_px,size_result,foreign_result,decision,processing_ms,latency_ms,n_frames_used,partial_view,model_version,settings_version,image_ref,note
+T0001,2026-12-18T19:42:48.531,t1_clear_catseye,t1_clear_catseye,0.9999,0.64,,,,16.2,,,,214.1,in_tolerance,known_type,ACCEPT,397.3,397.3,6,0,mnv2-frozen-20261216_2041-15b5961f,260438b330,items/T0001/,
+T0002,2026-12-18T19:43:12.233,t2_blue_solid,t2_blue_solid,0.9999,0.37,,,,16.34,,,,221.8,in_tolerance,known_type,ACCEPT,290.9,290.9,6,0,mnv2-frozen-20261216_2041-15b5961f,260438b330,items/T0002/,
+T0003,2026-12-18T19:43:53.140,t3_blue_speckled,t3_blue_speckled,1.0,0.53,,,,15.6,,,,209.9,in_tolerance,known_type,ACCEPT,290.0,290.0,6,0,mnv2-frozen-20261216_2041-15b5961f,260438b330,items/T0003/,

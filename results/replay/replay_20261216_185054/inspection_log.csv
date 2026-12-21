@@ -1,0 +1,7 @@
+trial_id,timestamp,predicted_type,confidence,diameter_mm,diameter_px,size_result,foreign_result,decision,processing_ms,latency_ms,n_frames_used,partial_view,model_version,settings_version,image_ref,note
+T0001,2026-12-16T18:50:54.335,unknown,,15.67,209.1,n/a,n/a,NO_CLASSIFIER,121.9,,6,0,none,2c40426fb7,items/T0001/ + data/raw/t1_clear_catseye/20261216_161839_479_e00028,
+T0002,2026-12-16T18:50:54.393,unknown,,15.94,212.7,n/a,n/a,NO_CLASSIFIER,199.3,,2,0,none,2c40426fb7,items/T0002/ + data/raw/t1_clear_catseye/20261216_161855_477_e00030,
+T0003,2026-12-16T18:50:54.729,unknown,,15.19,202.7,n/a,n/a,NO_CLASSIFIER,109.0,,5,0,none,2c40426fb7,items/T0003/ + data/raw/t1_clear_catseye/20261216_161908_145_e00037,
+T0004,2026-12-16T18:50:54.809,unknown,,16.3,217.5,n/a,n/a,NO_CLASSIFIER,93.7,,6,0,none,2c40426fb7,items/T0004/ + data/raw/t1_clear_catseye/20261216_161929_057_e00051,
+T0005,2026-12-16T18:50:54.869,unknown,,15.77,210.4,n/a,n/a,NO_CLASSIFIER,78.2,,5,0,none,2c40426fb7,items/T0005/ + data/raw/t1_clear_catseye/20261216_162046_649_e00070,
+T0006,2026-12-16T18:50:54.922,unknown,,16.15,215.5,n/a,n/a,NO_CLASSIFIER,86.5,,6,0,none,2c40426fb7,items/T0006/ + data/raw/t1_clear_catseye/20261216_162050_748_e00073,

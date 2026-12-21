@@ -1,0 +1,5 @@
+timestamp,reason,gap_s,dx_px,n_obs,gt_label,first_frame_id
+2026-12-16T18:50:54.476,bounce_gap,0.023,-48.3,10,t3_blue_speckled,104
+2026-12-16T18:50:54.542,bounce_gap,0.016,37.3,8,t3_blue_speckled,123
+2026-12-16T18:50:54.603,bounce_gap,0.058,-19.6,13,t3_blue_speckled,146
+2026-12-16T18:50:54.672,no_object,,,0,t3_blue_speckled,178

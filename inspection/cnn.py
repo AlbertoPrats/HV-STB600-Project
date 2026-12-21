@@ -38,6 +38,29 @@ Foreign-object (open-set) detection: foreign if ANY of
         out foreign -> stands in for "an unknown marble / object"
       * empty-background crops and CIFAR-10 images (obviously not marbles)
 
+Colour check (added 2026-12-18, no CNN retraining: `cnn.py colour`)
+    The CNN embedding is driven by pattern, not colour: a t3 blue-speckled
+    marble recoloured green was accepted as t3 100 % of the time. So every item
+    is also compared with the COLOUR of its predicted type:
+      * Lab colour space, chroma only (a*, b*; lightness L* ignored, so the
+        check does not react to brightness/exposure)
+      * 16 x 16 a*b* histogram of the pixels inside the marble disk
+        (radius 0.38 x crop; the marble is 0.40 x crop) = colour fingerprint
+      * reference per type = mean fingerprint of its TRAIN drops
+      * score = Hellinger distance (0 = same colours, 1 = no overlap) to the
+        predicted type's reference, median over the item's crops
+      * threshold per type = COLOUR_MARGIN (1.5) x the largest score of a real
+        train/val drop of that type, at least COLOUR_FLOOR (0.30)
+    Test (recoloured t3, 93 drops each): green, yellow, red, purple, cyan
+    0 % accepted; orange 61 % (its colours are those of t4 red speckled).
+    Real test drops: 0/111 flagged (max 0.67 of the threshold); live
+    2026-12-18 marbles max 0.77.
+
+Foreign decision: foreign if CNN score / CNN threshold > FOREIGN_REL_THRESHOLD
+(1.15, raised from 1.0 after the 2026-12-18 dry run: real t1 marbles reached
+0.87, paper objects were >= 1.42) OR colour distance > colour threshold OR
+confidence < CONF_MIN.
+
 Item = one drop: the crops demo.py would use (marble_vision.first_pass),
 probabilities averaged over them. All accuracies below are per drop.
 
@@ -46,6 +69,7 @@ Files (inspection/models/)
     ood_stats.npz       type means, shared precision matrix, k-NN reference embeddings
     model_info.json     labels, version, thresholds, training settings, metrics
     report.txt          evaluation report
+    colour_ref.npz      colour fingerprints per type (+ "colour" section in model_info.json)
     keras_home/         ImageNet weights download cache
 
 Usage
@@ -82,6 +106,13 @@ CONF_MIN = 0.60            # mean top probability below this -> foreign
 OOD_MARGIN = 1.25          # threshold = margin x largest validation-drop score
 L2 = 1e-4
 DROPOUT = 0.3
+
+FOREIGN_REL_THRESHOLD = 1.15  # CNN foreign score (max of score/threshold) above this -> foreign
+COLOUR_MARGIN = 1.5
+COLOUR_FLOOR = 0.30
+COLOUR_BINS = 16
+COLOUR_DISK = 0.38             # radius of the measured disk / crop size (marble: 0.40)
+COLOUR_FILE = MODEL_DIR / "colour_ref.npz"
 
 MODEL_FILE = MODEL_DIR / "marble_cnn.keras"
 STATS_FILE = MODEL_DIR / "ood_stats.npz"
@@ -131,6 +162,57 @@ def foreign_reasons(conf, scores, thr, conf_min=CONF_MIN):
     return r
 
 
+# --------------------------------------------------------------------------- colour check
+_DISK = {}
+
+
+def colour_hist(bgr):
+    """Colour fingerprint: sqrt of the normalised a*b* histogram inside the marble disk."""
+    h, w = bgr.shape[:2]
+    if (h, w) not in _DISK:
+        yy, xx = np.mgrid[:h, :w]
+        _DISK[(h, w)] = (((xx - (w - 1) / 2) ** 2 + (yy - (h - 1) / 2) ** 2)
+                         <= (COLOUR_DISK * min(h, w)) ** 2).astype(np.uint8)
+    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
+    hist = cv2.calcHist([lab], [1, 2], _DISK[(h, w)], [COLOUR_BINS, COLOUR_BINS], [64, 192, 64, 192])
+    return np.sqrt(hist / max(hist.sum(), 1)).astype(np.float32)
+
+
+def colour_distance(hists, ref):
+    """Median Hellinger distance of an item's crops to one type's reference fingerprint."""
+    return float(np.median([np.sqrt(max(0.0, 1.0 - float((h * ref).sum()))) for h in hists]))
+
+
+def build_colour():
+    """Colour references + thresholds from data/dataset (train refs, train+val thresholds)."""
+    info = json.loads(INFO_FILE.read_text())
+    labels = info["labels"]
+    groups = defaultdict(list)
+    for r in csv.DictReader(open(DATASET / "manifest.csv")):
+        if r["demo_frame"] == "1" and r["split"] in ("train", "val"):
+            groups[(r["split"], r["label"], r["session"], r["event"])].append(DATASET / r["file"])
+    hists = {k: [colour_hist(cv2.imread(str(f))) for f in v] for k, v in groups.items()}
+    refs = []
+    for t in labels:
+        m = np.mean([np.mean(h, axis=0) for k, h in hists.items() if k[0] == "train" and k[1] == t], axis=0)
+        refs.append(m / np.linalg.norm(m))           # unit length: Hellinger of a mean distribution
+    refs = np.stack(refs).astype(np.float32)
+    worst = {t: max(colour_distance(h, refs[i]) for k, h in hists.items() if k[1] == t)
+             for i, t in enumerate(labels)}
+    thr = {t: max(COLOUR_MARGIN * worst[t], COLOUR_FLOOR) for t in labels}
+    np.savez(COLOUR_FILE, refs=refs)
+    h = hashlib.sha1(COLOUR_FILE.read_bytes()).hexdigest()[:6]
+    info["colour"] = dict(built=dt.datetime.now().isoformat(timespec="seconds"), hash=h,
+                          space="Lab a*b* (L* ignored)", bins=COLOUR_BINS, disk=COLOUR_DISK,
+                          distance="Hellinger, median over crops", margin=COLOUR_MARGIN,
+                          floor=COLOUR_FLOOR, worst_train_val={t: round(v, 4) for t, v in worst.items()},
+                          thresholds={t: round(v, 4) for t, v in thr.items()})
+    info["foreign_rel_threshold"] = FOREIGN_REL_THRESHOLD
+    INFO_FILE.write_text(json.dumps(info, indent=2))
+    print("colour thresholds:", {t.split("_")[0]: round(v, 3) for t, v in thr.items()})
+    print(f"wrote {COLOUR_FILE} and the 'colour' section of {INFO_FILE}")
+
+
 # --------------------------------------------------------------------------- inference
 class MarbleClassifier:
     """What demo.py uses: .labels, .version, .predict(crops), .classify(crops)."""
@@ -149,6 +231,12 @@ class MarbleClassifier:
         self.version = self.info["version"]
         self.ood_threshold = self.info["ood_thresholds"]
         self.conf_min = self.info["conf_min"]
+        self.foreign_rel_threshold = self.info.get("foreign_rel_threshold", 1.0)
+        self.colour = None
+        if (model_dir / COLOUR_FILE.name).exists() and "colour" in self.info:
+            self.colour = dict(refs=np.load(model_dir / COLOUR_FILE.name)["refs"],
+                               thresholds=self.info["colour"]["thresholds"])
+            self.version += f"+colour-{self.info['colour']['hash']}"
         self.classify([np.zeros((IMG, IMG, 3), np.uint8)])         # warm-up: first item not slow
 
     def _forward(self, crops):
@@ -161,11 +249,24 @@ class MarbleClassifier:
     def classify(self, crops):
         probs, emb = self._forward(crops)
         p, k, conf, scores = item_scores(probs, emb, self.stats)
-        reasons = foreign_reasons(conf, scores, self.ood_threshold, self.conf_min)
-        # one number for the log: the larger score relative to its threshold (> 1 = foreign)
+        t = self.labels[k]
+        # CNN check: one number = the larger detector score relative to its own threshold
         rel = max(scores[n] / self.ood_threshold[n] for n in scores)
-        return dict(type=self.labels[k], confidence=conf, probs=p, ood_score=rel, scores=scores,
-                    ood_threshold=self.ood_threshold, foreign=bool(reasons), reason="; ".join(reasons))
+        reasons = []
+        if rel > self.foreign_rel_threshold:
+            reasons.append(f"CNN foreign score {rel:.2f} > {self.foreign_rel_threshold:.2f}")
+        if conf < self.conf_min:
+            reasons.append(f"confidence {conf:.2f} < {self.conf_min:.2f}")
+        colour_dist = colour_thr = None
+        if self.colour is not None:            # colour must match the predicted type
+            colour_dist = colour_distance([colour_hist(c) for c in crops], self.colour["refs"][k])
+            colour_thr = self.colour["thresholds"][t]
+            if colour_dist > colour_thr:
+                reasons.append(f"colour distance {colour_dist:.2f} > {colour_thr:.2f}")
+        return dict(type=t, confidence=conf, probs=p, ood_score=rel, scores=scores,
+                    ood_threshold=self.ood_threshold, foreign_rel_threshold=self.foreign_rel_threshold,
+                    colour_distance=colour_dist, colour_threshold=colour_thr,
+                    foreign=bool(reasons), reason="; ".join(reasons))
 
 
 def load(model_dir=MODEL_DIR):
@@ -449,7 +550,7 @@ def predict_files(paths):
     clf = load()
     for p in paths:
         r = clf.classify([cv2.imread(p)])
-        print(f"{p}: {r['type']} conf {r['confidence']:.3f} scores {r['scores']}"
+        print(f"{p}: {r['type']} conf {r['confidence']:.3f} scores {r['scores']} colour {r['colour_distance']}"
               f"{'  FOREIGN: ' + r['reason'] if r['foreign'] else ''}")
 
 
@@ -460,9 +561,12 @@ def main():
     t.add_argument("--aug", type=int, default=AUG_COPIES, help="augmented copies per train crop")
     pr = sub.add_parser("predict")
     pr.add_argument("files", nargs="+")
+    sub.add_parser("colour", help="(re)build the colour check from data/dataset (seconds, no retraining)")
     args = ap.parse_args()
     if args.cmd == "train":
         train(args)
+    elif args.cmd == "colour":
+        build_colour()
     else:
         predict_files(args.files)
 

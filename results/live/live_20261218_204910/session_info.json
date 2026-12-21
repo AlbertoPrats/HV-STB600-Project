@@ -1,0 +1,306 @@
+{
+  "mode": "live",
+  "started": "2026-12-18T20:49:10",
+  "settings_version": "a2311cc36b",
+  "decision_params": {
+    "BOUNCE_GAP_S": 0.6,
+    "SLOW_GAP_S": 2.0,
+    "FAST_PX_PER_FRAME": 60,
+    "vision": {
+      "DIFF_THRESH": 30,
+      "SHIFT_DS": 2,
+      "MIN_SHIFT": 0.5,
+      "CLOSE_KERNEL": 15,
+      "EDGE_MARGIN": 2,
+      "MIN_OBJ_DIAM_PX": 60,
+      "MIN_SOLIDITY": 0.9,
+      "CROP_MARGIN": 1.25,
+      "CROP_OUT": 224
+    },
+    "classifier": "mnv2-frozen-20261216_2041-15b5961f+colour-55dded",
+    "classifier_thresholds": {
+      "ood_threshold": {
+        "maha": 59.983768463134766,
+        "knn": 0.2456885576248169
+      },
+      "conf_min": 0.6,
+      "foreign_rel_threshold": 1.15
+    },
+    "colour_thresholds": {
+      "t1_clear_catseye": 0.601,
+      "t2_blue_solid": 0.5196,
+      "t3_blue_speckled": 0.4749,
+      "t4_red_speckled": 0.4918,
+      "t5_teal_solid": 0.7784,
+      "t6_clear_orange": 0.5182,
+      "t7_white_swirl": 0.3,
+      "t8_orange_swirl": 0.5008
+    }
+  },
+  "classifier": "cnn",
+  "model_version": "mnv2-frozen-20261216_2041-15b5961f+colour-55dded",
+  "camera_settings": {
+    "camera": {
+      "pixel_format": "BayerRG8",
+      "width": 1000,
+      "height": 384,
+      "offset_x": 616,
+      "offset_y": 820,
+      "exposure_us": 50.0,
+      "gain_db": 12.0,
+      "gamma": 1.0,
+      "black_level": 0.0,
+      "balance_ratio": {
+        "Red": 1.0479,
+        "Green": 1.0,
+        "Blue": 0.9929
+      },
+      "reverse_x": false,
+      "reverse_y": false
+    },
+    "view": {
+      "rotate": 0
+    },
+    "detection": {
+      "subsample": 4,
+      "diff_thresh": 25,
+      "min_pixels": 640,
+      "bg_alpha": 0.05,
+      "pre_frames": 4,
+      "post_frames": 4,
+      "min_frames": 2,
+      "max_frames": 300
+    },
+    "capture": {
+      "labels": [
+        "t1_clear_catseye",
+        "t2_blue_solid",
+        "t3_blue_speckled",
+        "t4_red_speckled",
+        "t5_teal_solid",
+        "t6_clear_orange",
+        "t7_white_swirl",
+        "t8_orange_swirl"
+      ],
+      "out_dir": "../data/raw",
+      "save_mode": "bayer",
+      "png_compression": 1
+    },
+    "info": {
+      "model": "a2A2448-75ucPRO",
+      "serial": "40348543",
+      "resulting_fps": 310.4,
+      "saved_at": "2026-12-16T15:52:10"
+    }
+  },
+  "calibration": {
+    "created": "2026-12-16T19:44:36",
+    "method": "Standard marbles as calibration objects (caliper d_ref). Diameter = robust circle fit on the segmented outline (marble_vision), median over the whole-object frames of the first passage of a drop. px/mm per type = median train-split drop diameter / d_ref; global px/mm = median of the per-type values (used for foreign objects). Validated on val+test drops.",
+    "tolerance": 0.1,
+    "d_ref_mm": {
+      "t1_clear_catseye": 16.011,
+      "t2_blue_solid": 16.456,
+      "t3_blue_speckled": 15.833,
+      "t4_red_speckled": 15.967,
+      "t5_teal_solid": 15.811,
+      "t6_clear_orange": 15.956,
+      "t7_white_swirl": 16.311,
+      "t8_orange_swirl": 15.644
+    },
+    "allowed_range_mm": {
+      "t1_clear_catseye": [
+        14.41,
+        17.612
+      ],
+      "t2_blue_solid": [
+        14.81,
+        18.101
+      ],
+      "t3_blue_speckled": [
+        14.25,
+        17.417
+      ],
+      "t4_red_speckled": [
+        14.37,
+        17.563
+      ],
+      "t5_teal_solid": [
+        14.23,
+        17.392
+      ],
+      "t6_clear_orange": [
+        14.36,
+        17.551
+      ],
+      "t7_white_swirl": [
+        14.68,
+        17.942
+      ],
+      "t8_orange_swirl": [
+        14.08,
+        17.209
+      ]
+    },
+    "caliper_readings_mm": {
+      "t1_clear_catseye": [
+        16.0,
+        16.1,
+        16.1,
+        16.1,
+        15.9,
+        16.0,
+        15.9,
+        16.0,
+        16.0
+      ],
+      "t2_blue_solid": [
+        16.3,
+        16.5,
+        16.3,
+        16.6,
+        16.6,
+        16.6,
+        16.4,
+        16.5,
+        16.3
+      ],
+      "t3_blue_speckled": [
+        15.9,
+        15.8,
+        15.9,
+        15.9,
+        16.0,
+        16.3,
+        15.5,
+        15.6,
+        15.6
+      ],
+      "t4_red_speckled": [
+        16.3,
+        16.6,
+        15.6,
+        16.0,
+        16.1,
+        16.2,
+        15.7,
+        15.6,
+        15.6
+      ],
+      "t5_teal_solid": [
+        16.0,
+        16.0,
+        16.0,
+        15.6,
+        15.5,
+        15.6,
+        15.8,
+        15.9,
+        15.9
+      ],
+      "t6_clear_orange": [
+        16.1,
+        16.0,
+        16.2,
+        15.8,
+        15.9,
+        15.9,
+        16.0,
+        15.8,
+        15.9
+      ],
+      "t7_white_swirl": [
+        16.5,
+        16.5,
+        16.5,
+        16.4,
+        16.5,
+        16.4,
+        16.0,
+        16.0,
+        16.0
+      ],
+      "t8_orange_swirl": [
+        15.8,
+        15.7,
+        15.6,
+        15.5,
+        15.5,
+        15.4,
+        15.8,
+        15.7,
+        15.8
+      ]
+    },
+    "px_per_mm": {
+      "global": 13.3383,
+      "per_type": {
+        "t1_clear_catseye": 13.2161,
+        "t2_blue_solid": 13.5753,
+        "t3_blue_speckled": 13.4519,
+        "t4_red_speckled": 13.174,
+        "t5_teal_solid": 13.4688,
+        "t6_clear_orange": 12.8523,
+        "t7_white_swirl": 13.2248,
+        "t8_orange_swirl": 13.5898
+      }
+    },
+    "scale_mode": "per_type",
+    "train_drops_per_type": {
+      "t1_clear_catseye": 60,
+      "t2_blue_solid": 68,
+      "t3_blue_speckled": 65,
+      "t4_red_speckled": 62,
+      "t5_teal_solid": 68,
+      "t6_clear_orange": 68,
+      "t7_white_swirl": 70,
+      "t8_orange_swirl": 54
+    },
+    "train_median_px": {
+      "t1_clear_catseye": 211.6,
+      "t2_blue_solid": 223.39,
+      "t3_blue_speckled": 212.99,
+      "t4_red_speckled": 210.35,
+      "t5_teal_solid": 212.96,
+      "t6_clear_orange": 205.07,
+      "t7_white_swirl": 215.71,
+      "t8_orange_swirl": 212.6
+    },
+    "validation": {
+      "per_type": {
+        "n_drops": 223,
+        "inside_tolerance": 223,
+        "mean_err_pct": 0.29,
+        "std_err_pct": 2.07,
+        "max_abs_err_pct": 6.96,
+        "max_abs_err_pct_per_type": {
+          "t1_clear_catseye": 4.21,
+          "t2_blue_solid": 4.41,
+          "t3_blue_speckled": 3.58,
+          "t4_red_speckled": 5.78,
+          "t5_teal_solid": 5.02,
+          "t6_clear_orange": 3.07,
+          "t7_white_swirl": 5.12,
+          "t8_orange_swirl": 6.96
+        }
+      },
+      "global": {
+        "n_drops": 223,
+        "inside_tolerance": 223,
+        "mean_err_pct": 0.11,
+        "std_err_pct": 2.74,
+        "max_abs_err_pct": 8.98,
+        "max_abs_err_pct_per_type": {
+          "t1_clear_catseye": 5.08,
+          "t2_blue_solid": 6.27,
+          "t3_blue_speckled": 4.46,
+          "t4_red_speckled": 5.09,
+          "t5_teal_solid": 6.05,
+          "t6_clear_orange": 5.98,
+          "t7_white_swirl": 4.23,
+          "t8_orange_swirl": 8.98
+        }
+      }
+    }
+  },
+  "replay": null
+}

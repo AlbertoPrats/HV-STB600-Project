@@ -1,0 +1,9 @@
+timestamp,reason,gap_s,vx_px_per_frame,n_obs,gt_label,first_frame_id
+2026-12-18T19:44:35.386,bounce_gap,0.003,-54.7,10,t1_clear_catseye,104
+2026-12-18T19:44:35.478,bounce_gap,0.003,19.0,8,t1_clear_catseye,123
+2026-12-18T19:44:35.553,bounce_gap,0.029,-5.4,13,t1_clear_catseye,146
+2026-12-18T19:44:35.648,no_object,0.039,,0,t1_clear_catseye,178
+2026-12-18T19:44:36.367,bounce_gap,0.064,-38.5,2,t2_blue_solid,584
+2026-12-18T19:44:36.699,bounce_gap,0.003,-21.6,2,t2_blue_solid,775
+2026-12-18T19:44:36.805,bounce_gap,0.064,-24.7,20,t2_blue_solid,813
+2026-12-18T19:44:36.947,no_object,0.032,,0,t2_blue_solid,859

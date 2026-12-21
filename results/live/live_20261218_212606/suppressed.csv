@@ -1,0 +1,5 @@
+timestamp,reason,gap_s,vx_px_per_frame,n_obs,gt_label,first_frame_id
+2026-12-18T21:26:32.459,bounce_gap,0.003,,10,,7647
+2026-12-18T21:26:32.555,no_object,0.023,,0,,7675
+2026-12-18T21:26:42.685,bounce_gap,0.142,-23.9,19,,10818
+2026-12-18T21:27:02.342,no_object,2.981,,0,,16918

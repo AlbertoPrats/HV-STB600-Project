@@ -121,5 +121,36 @@
         "n_known": 99
       }
     }
-  }
+  },
+  "colour": {
+    "built": "2026-12-18T20:28:49",
+    "hash": "55dded",
+    "space": "Lab a*b* (L* ignored)",
+    "bins": 16,
+    "disk": 0.38,
+    "distance": "Hellinger, median over crops",
+    "margin": 1.5,
+    "floor": 0.3,
+    "worst_train_val": {
+      "t1_clear_catseye": 0.4007,
+      "t2_blue_solid": 0.3464,
+      "t3_blue_speckled": 0.3166,
+      "t4_red_speckled": 0.3279,
+      "t5_teal_solid": 0.5189,
+      "t6_clear_orange": 0.3455,
+      "t7_white_swirl": 0.1747,
+      "t8_orange_swirl": 0.3339
+    },
+    "thresholds": {
+      "t1_clear_catseye": 0.601,
+      "t2_blue_solid": 0.5196,
+      "t3_blue_speckled": 0.4749,
+      "t4_red_speckled": 0.4918,
+      "t5_teal_solid": 0.7784,
+      "t6_clear_orange": 0.5182,
+      "t7_white_swirl": 0.3,
+      "t8_orange_swirl": 0.5008
+    }
+  },
+  "foreign_rel_threshold": 1.15
 }

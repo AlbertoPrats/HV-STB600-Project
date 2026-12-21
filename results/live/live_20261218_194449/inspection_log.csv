@@ -1,0 +1,1 @@
+trial_id,timestamp,predicted_type,confidence,foreign_score,diameter_mm,diameter_px,size_result,foreign_result,decision,processing_ms,latency_ms,n_frames_used,partial_view,model_version,settings_version,image_ref,note
