@@ -46,7 +46,7 @@ score against its threshold, and ACCEPTED / REJECTED.
 
 Ground truth is never given to the classifier or the decision rules. In live
 mode ground_truth.csv lists every trial ID with an empty label, to be filled
-in from the demo's trial list afterwards (then re-export: see export_log());
+in from the demo's trial list afterwards, then re-export with --export.
 in replay mode it holds the recorded labels.
 
 Output: data/inspection_logs/<live|replay>_<YYYYmmdd_HHMMSS>/
@@ -63,6 +63,9 @@ Usage
     ~/uni/STB600/STB600/bin/python inspection/demo.py                  # live
     ~/uni/STB600/STB600/bin/python inspection/demo.py --replay --split test
     ~/uni/STB600/STB600/bin/python inspection/demo.py --replay --split all --gui
+    ~/uni/STB600/STB600/bin/python inspection/demo.py --export data/inspection_logs/live_<...>
+        after a live demo: fill in the gt_label column of ground_truth.csv (t1_... to
+        t8_..., challenge, foreign) and re-write inspection_log_export.csv + evaluation.txt
 """
 
 import argparse
@@ -275,6 +278,29 @@ class InspectionLog:
         return report
 
 
+def export_log(log_dir):
+    """Re-export a finished session after its ground_truth.csv has been filled in."""
+    log_dir = Path(log_dir)
+    for name in ("inspection_log.csv", "ground_truth.csv", "operator_notes.csv"):
+        if not (log_dir / name).exists():
+            raise SystemExit(f"{log_dir / name} not found: give a session folder of data/inspection_logs")
+    valid = set(json.loads(CALIBRATION.read_text())["d_ref_mm"]) | set(EXTRA_GT)
+    gt = list(csv.DictReader(open(log_dir / "ground_truth.csv")))
+    bad = [(r["trial_id"], r["gt_label"]) for r in gt if r["gt_label"].strip() not in valid | {""}]
+    empty = [r["trial_id"] for r in gt if not r["gt_label"].strip()]
+    if bad:
+        raise SystemExit("unknown ground-truth labels (typo?): "
+                         + ", ".join(f"{i}={l!r}" for i, l in bad)
+                         + "\nvalid labels: " + ", ".join(sorted(valid)))
+    log = object.__new__(InspectionLog)           # existing session: no new folder, no writer threads
+    log.dir, log.lock, log._files = log_dir, threading.Lock(), {}
+    report = log.export()
+    print(report)
+    if empty:
+        print(f"WARNING: {len(empty)} trial(s) still without ground truth: {', '.join(empty)}")
+    print(f"written: {log_dir / 'inspection_log_export.csv'}, {log_dir / 'evaluation.txt'}")
+
+
 def evaluate(items, gt, notes):
     """Error counts, each error type separately (brief: stage 1 + stage 2)."""
     by_gt = collections.defaultdict(list)
@@ -332,7 +358,7 @@ def evaluate(items, gt, notes):
                   "  accepted as: " + ", ".join(f"{k} {v}" for k, v in sorted(typ.items()))]
     lines += ["", "type_err: standard marble given a wrong type; false_rej_*: in-tolerance marble "
               "rejected; false_accept: challenge/foreign item accepted; wrong_reason: rejected "
-              "for the wrong reason; missed/dup: operator notes (M / D keys)."]
+              "for the wrong reason; missed/dup: operator notes (operator_notes.csv; no keys during the demo, count missed drops from the trial list)."]
     return "\n".join(lines) + "\n"
 
 
@@ -812,7 +838,12 @@ def main():
     ap.add_argument("--limit", type=int, help="replay: only the first N drops")
     ap.add_argument("--realtime", action="store_true", help="replay at the camera frame rate")
     ap.add_argument("--gui", action="store_true", help="replay: show the demo window")
+    ap.add_argument("--export", metavar="LOG_DIR",
+                    help="re-export a finished session after filling in its ground_truth.csv (no camera)")
     args = ap.parse_args()
+    if args.export:
+        export_log(args.export)
+        return
 
     if not CALIBRATION.exists():
         raise SystemExit("inspection/calibration.json missing: run inspection/calibrate.py first")
